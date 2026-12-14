@@ -184,7 +184,11 @@ func (m *lookupManager) preload(ctx context.Context, parts []string) (map[string
 }
 
 func (m *lookupManager) preloadWith(ctx context.Context, b *lookupBackend, parts []string) (map[string]string, error) {
-	if b == nil || b.load == nil {
+	if b == nil {
+		// 与单点查询保持同一措辞：后端未注册
+		return nil, fmt.Errorf("%s translator not registered", m.name)
+	}
+	if b.load == nil {
 		return nil, fmt.Errorf("%s translator does not support preload (implement DictTableLoader)", m.name)
 	}
 	group := cacheGroup(parts)

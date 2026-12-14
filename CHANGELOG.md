@@ -51,6 +51,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   配置变更代次（在途请求与换代次交叉）、`SkipCache` 与批量预取走实例后端。
 - `bench_test.go` 新增 Isolated 双路径基准（`BenchmarkIsolatedTranslateSingle/Batch`）。
 
+### Added — P3 Framework 兼容接入
+
+- `NewFrameworkWithManager(*DictManager) (*Framework, error)`：组合已有 manager（通常是 Isolated），
+  **拒绝 nil 与未初始化零值**，禁止隐式回落 Legacy；不接受第二份 Config。
+- `(*Framework).Manager()`：返回组合的原始实例。
+- `(*Framework).Preload(dictTypes ...string) error`：走**所属 manager 的字典表后端**；
+  成功覆盖快照、失败保留旧快照、多字典依次加载（失败即返回，此前成功的保留）；
+  Isolated 会复制 `LoadDict` 返回的 map 再发布快照。**不新增** ClearPreload / 异步 / 定时刷新。
+- `Init()`：`NewFramework(cfg)` 仍用构造配置（历史行为）；`NewFrameworkWithManager` 读
+  **所属 manager 的配置快照**（Plugins / PreloadDicts），因此没有第二份翻译期配置。
+  `Plugin.Init` 收到 `Custom` 的**副本**，插件无法修改内部配置。
+- `ClearCache()`：Isolated → 只做本实例结果缓存命名空间失效，**不调用**共享存储的 `Clear()`；
+  Legacy（两种入口）→ 保持历史语义。
+- 预加载错误区分两种情形：`... translator not registered` 与
+  `... does not support preload (implement DictTableLoader)`。
+- `tests/audit/p3_framework_test.go`：构造校验、Init 读 manager 配置、插件拿到 Custom 副本、
+  快照所有权（后端改数据不影响已发布快照）、失败保留旧快照、不支持预加载的两种错误、
+  ClearCache 作用域（Isolated 不触共享存储 / Legacy 清空）、命名默认策略 + 指标一次。
+
 ### Notes（P2）
 
 - `Isolated` 的实例级 `Enable*`/`Clear*` 只影响本实例；Legacy 下它们等价包级操作
