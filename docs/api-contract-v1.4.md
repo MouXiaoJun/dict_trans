@@ -18,6 +18,9 @@
 > 10. §14 补四组用例（零值 manager、map 所有权、缓存代次、预加载快照 vs 预热）。
 >
 > **rev2 修订（依据 Owner 二轮决策）**：
+> 0. 实现反馈（P1 验收）：Isolated 的配置在构造时必然已初始化，读到 nil 视为**不变量被破坏**
+>    直接 panic，**不回落全局**；`mode()` 同样不再把未初始化实例解释为 Legacy。
+>
 > 1. 纳入 `Framework.Preload(dictTypes ...string) error`；`NewFrameworkWithManager` 的 `Init()`
 >    读**所属 Manager 的配置快照**（含 `Plugins` / `PreloadDicts`），不是空实现、也不是第二份配置。
 > 2. `NewFrameworkWithManager` 改为 `(*Framework, error)`：nil / 未正确初始化的 Manager 返回错误，
@@ -243,7 +246,7 @@ func (f *Framework) Preload(dictTypes ...string) error
 | `NewFramework(cfg)` | **不变**：Legacy 绑定（`NewDictManager()`）+ 用 `cfg` 做 Init（插件、预加载、内部缓存）；翻译期仍读全局配置 |
 | `NewFrameworkWithManager(m)` | 不做任何配置覆盖：翻译走 `m`，预加载从 `m` 的后端取。**包级注册是否影响它取决于 `m` 的模式**：Isolated manager 不受影响；Legacy manager 仍受包级 `Register*` / `SetConfig` 影响（这是 Legacy 的既有语义，Framework 不改变它） |
 | `manager == nil` | 返回 `(nil, ErrInvalidRegistration)` 包装；**不回落 Legacy**（否则等于在门面层重新引入隐式回落） |
-| 零值 `&DictManager{}` | 视为"未注册任何东西的合法空实例"，允许（判据见 §12.2） |
+| 零值 `&DictManager{}` | **拒绝**：视为未初始化实例，返回 `ErrInvalidRegistration` 包装（判据见 §2.1 / §12.2） |
 | `Director`/`Manager()` | 只返回组合的 manager，不暴露内部其他字段 |
 | `Translate` | 解析到内置 `DefaultTranslateStrategy` 时 → `manager.TranslateWithOptions`（与普通路径完全一致）；自定义策略保持扩展语义；指标只在 Framework 出口记一次 |
 | `ClearCache`（Legacy 绑定） | 保持现状：有 `CustomCache` 则 `Clear()`，否则清内部内存缓存 |
@@ -294,6 +297,7 @@ func (f *Framework) Preload(dictTypes ...string) error
 | `NewFrameworkWithManager(nil)` | 返回 `(nil, ErrInvalidRegistration)` 包装；**不回落 Legacy** |
 | `NewFrameworkWithManager(&DictManager{})`（未初始化零值） | 同上（判据见 §2.1） |
 | `m.Mask` / `m.Translate` 传非指针 | 现有 `ErrNotPointer` 等不变 |
+| 未初始化实例上的任何 `m.*` 实例方法 | 视为不变量被破坏：构造/校验路径返回错误；内部读取路径（如 `dm.config()`）**panic**，不隐式回落 Legacy |
 
 ## 8. 并发契约
 

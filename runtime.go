@@ -26,10 +26,11 @@ type managerRuntime struct {
 // ready 判断 Manager 是否已通过构造入口创建（零值返回 false）。
 func (dm *DictManager) ready() bool { return dm != nil && dm.rt != nil }
 
-// mode 返回运行模式；未初始化的实例按 Legacy 处理（仅用于内部诊断路径）。
+// mode 返回运行模式。未初始化的实例属于**不变量被破坏**，直接 panic，
+// 不能隐式解释为 Legacy（那会让缺陷静默通过）。
 func (dm *DictManager) mode() managerMode {
 	if dm == nil || dm.rt == nil {
-		return modeLegacy
+		panic("dict: DictManager is not initialized (use NewDictManager or NewIsolatedManager)")
 	}
 	return dm.rt.mode
 }
@@ -38,13 +39,15 @@ func (dm *DictManager) mode() managerMode {
 //   - Legacy：全局配置快照（与历史行为一致，之后 SetConfig 仍对它生效）
 //   - Isolated：本实例自己的配置（包级 SetConfig 不影响它）
 //
-// 注意：这里返回的是内部读取视图，调用方不得修改；对外暴露的 GetConfig 会复制。
+// **Isolated 绝不回落全局**：构造时配置必然已初始化，读到 nil 说明不变量被破坏，直接 panic。
+// 注意：这里返回内部读取视图，调用方不得修改；对外暴露的 GetConfig 会复制。
 func (dm *DictManager) config() *Config {
 	if dm != nil && dm.rt != nil && dm.rt.mode == modeIsolated {
-		if c := dm.rt.cfg.Load(); c != nil {
-			return c
+		c := dm.rt.cfg.Load()
+		if c == nil {
+			panic("dict: isolated manager config is nil (invariant violated)")
 		}
-		return configValue.Load()
+		return c
 	}
 	return configValue.Load()
 }

@@ -18,8 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - 导出哨兵错误 `ErrInvalidConfig` / `ErrInvalidRegistration`，具体错误以 `%w` 包装，支持 `errors.Is`。
   - 配置校验（构造期与实例级 `SetConfig` 共用）：负 TTL / 负阈值 / 负并发 / nil 中间件 / nil 插件 /
     空或 nil 工厂 / typed nil `CustomCache` 一律报错；`MaxEntries <= 0` 仍为"不限容量"。
-  - 实例配置真正被消费：`BatchQueryThreshold`、`ParallelThreshold`、`MaxConcurrency`、中间件与
-    `Plugins`/`PreloadDicts` 的读取都走所属 manager 的配置视图。
+  - 实例配置真正被消费：`BatchQueryThreshold`、`ParallelThreshold`、`MaxConcurrency` 与**中间件**
+    的读取走所属 manager 的配置视图。`Plugins` / `PreloadDicts` 的消费在 `Framework.Init`，
+    属于 P3，本阶段**未接入**。
+  - `m.GetConfig()` 在 Legacy 与 Isolated 下都返回**结构化副本**（改返回值不影响运行时或全局）；
+    仅旧包级 `GetConfig` 保持历史引用语义。
 - `tests/audit/p1_runtime_test.go`：构造、校验矩阵（8 条非法 + 4 条合法边界）、配置隔离、
   Legacy 对照、实例配置被消费、并发 `SetConfig`/`GetConfig`。
 

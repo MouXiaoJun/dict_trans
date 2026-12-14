@@ -54,14 +54,11 @@ func (dm *DictManager) SetConfig(config *Config) error {
 	return nil
 }
 
-// GetConfig 返回本实例读取的配置。
+// GetConfig 返回本实例读取的配置，**两种模式下都是结构化副本**：
+// 修改返回值不会影响运行时，也不会影响全局配置。
 //
-//   - Isolated：返回**结构化副本**，修改它不影响运行时（消除别名风险）。
-//   - Legacy：与包级 GetConfig 一致，返回全局配置快照（不得就地修改）——
-//     这是历史契约，不做改变。
+// 对比：包级 GetConfig 保持历史引用语义（返回全局快照，调用方不得就地修改）。
+// 新接口不继承旧接口的别名风险。
 func (dm *DictManager) GetConfig() *Config {
-	if dm.ready() && dm.rt.mode == modeIsolated {
-		return cloneConfig(dm.rt.cfg.Load())
-	}
-	return GetConfig()
+	return cloneConfig(dm.config())
 }

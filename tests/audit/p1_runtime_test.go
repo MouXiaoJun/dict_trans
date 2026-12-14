@@ -256,3 +256,92 @@ func TestP1ConcurrentSetAndGetConfig(t *testing.T) {
 }
 
 var _ = atomic.LoadInt64
+
+// GetConfig 返回的副本不得回写：Legacy 与 Isolated 都要验证（改返回值不影响运行时）。
+func TestP1GetConfigReturnsCopyBothModes(t *testing.T) {
+	old := dict.GetConfig()
+	t.Cleanup(func() { dict.SetConfig(old) })
+
+	global := *old
+	global.Cache.TTL = 500
+	dict.SetConfig(&global)
+
+	legacy := dict.NewDictManager()
+	// Isolated 用显式配置（ManagerOptions{} 表示"库默认值"，不继承当前全局配置）
+	if _, err := dict.NewIsolatedManager(dict.ManagerOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	iso, err := dict.NewIsolatedManager(dict.ManagerOptions{Config: &global})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for name, m := range map[string]*dict.DictManager{"legacy": legacy, "isolated": iso} {
+		got := m.GetConfig()
+		if got.Cache.TTL != 500 {
+			t.Fatalf("%s: 初始 TTL 应为 500，得到 %d", name, got.Cache.TTL)
+		}
+		got.Cache.TTL = 999
+		got.Performance.MaxConcurrency = 12345
+		if after := m.GetConfig().Cache.TTL; after != 500 {
+			t.Fatalf("%s: 修改 GetConfig 返回值不应生效，TTL=%d", name, after)
+		}
+	}
+	// Legacy 的副本修改更不能影响全局
+	if got := dict.GetConfig().Cache.TTL; got != 500 {
+		t.Fatalf("修改 Legacy 实例 GetConfig 的返回值不应影响包级配置，TTL=%d", got)
+	}
+}
+
+// 结构化复制：slice / map 各复制一层；外部修改原对象不得影响实例配置。
+func TestP1ConfigStructuralCopy(t *testing.T) {
+	src := *dict.GetConfig()
+	src.Performance.PreloadDicts = []string{"a", "b"}
+	src.Extensions.Middlewares = []dict.Middleware{mwFunc(func(*dict.TranslateContext) {})}
+	src.Extensions.TranslatorFactories = map[string]dict.TranslatorFactory{"f": fakeFactory{}}
+	src.Custom = map[string]any{"k": "v"}
+	src.Cache.TTL = 77
+
+	m, err := dict.NewIsolatedManager(dict.ManagerOptions{Config: &src})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 构造后修改调用方对象
+	src.Performance.PreloadDicts[0] = "mutated"
+	src.Extensions.Middlewares[0] = nil
+	src.Extensions.TranslatorFactories["f"] = nil
+	src.Custom["k"] = "mutated"
+	src.Cache.TTL = 0
+
+	got := m.GetConfig()
+	if got.Performance.PreloadDicts[0] != "a" {
+		t.Fatalf("PreloadDicts 未复制: %v", got.Performance.PreloadDicts)
+	}
+	if got.Extensions.Middlewares[0] == nil {
+		t.Fatal("Middlewares 未复制")
+	}
+	if got.Extensions.TranslatorFactories["f"] == nil {
+		t.Fatal("TranslatorFactories 未复制")
+	}
+	if got.Custom["k"] != "v" {
+		t.Fatalf("Custom 未复制: %v", got.Custom)
+	}
+	if got.Cache.TTL != 77 {
+		t.Fatalf("TTL 应保持构造时的值: %d", got.Cache.TTL)
+	}
+
+	// SetConfig 同样要复制输入对象
+	next := *dict.GetConfig()
+	next.Cache.TTL = 88
+	next.Custom = map[string]any{"x": 1}
+	if err := m.SetConfig(&next); err != nil {
+		t.Fatal(err)
+	}
+	next.Cache.TTL = 0
+	next.Custom["x"] = 2
+	after := m.GetConfig()
+	if after.Cache.TTL != 88 || after.Custom["x"] != 1 {
+		t.Fatalf("SetConfig 输入对象未复制: TTL=%d Custom=%v", after.Cache.TTL, after.Custom)
+	}
+}
