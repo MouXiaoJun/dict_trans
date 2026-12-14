@@ -1,8 +1,21 @@
-# v1.4.0 公开 API 契约（设计稿 rev2，未实现）
+# v1.4.0 公开 API 契约（定稿 rev3，未实现）
 
-> 文档头：`status: draft for review (rev2)` · `owner: maintainer` · `last_verified: 2026-12-13`
+> 文档头：`status: approved for implementation (rev3)` · `owner: maintainer` · `last_verified: 2026-12-13`
 > 本文只定义**形态与语义**，不包含实现。依据：[架构评估 rev3](architecture-assessment-v1.4.md)、
-> [ADR 0002 rev3](adr/0002-runtime-state-ownership.md)。任何实现提交都必须逐条对照本文。
+> [ADR 0002（Accepted）](adr/0002-runtime-state-ownership.md)。任何实现提交都必须逐条对照本文。
+>
+> **rev3 修订（依据 Owner 三轮复审，实施前最后一轮）**：
+> 1. 清除"nil Manager 回落 Legacy"的残留描述（§7 与 §6 保持一致：一律返回错误）。
+> 2. §13 计数修正为 **20 项**；删除不可靠的"+17 行"预估，改为"以实施 PR 的 `apibaseline` 实际 Diff 为准"。
+> 3. §3 明确**只有本次新增的 5 个实例注册方法**返回 `error`，既有方法签名与宽容行为不变。
+> 4. §4 区分入口规则：`m.SetConfig` 先校验并复制；包级 `SetConfig` 保持历史契约（不校验、不复制）。
+> 5. §6 修正绝对表述：Legacy manager **仍受包级注册影响**，Isolated 不受影响。
+> 6. 新增 §2.1 零值 `DictManager` 不可用（nil map panic）与内部 runtime 绑定判据；`NewFrameworkWithManager`
+>    拒绝 nil 与未初始化零值。
+> 7. 新增 §3.1 可变 map 所有权（Isolated 注册复制传入 map、`GetDict` 返回副本；Legacy 保持引用语义）。
+> 8. 新增 §5.1 配置/后端/缓存**代次失效语义**：在途旧请求不得写入新代次。
+> 9. 新增 §12.2 四项细节定稿（哨兵错误、初始化判据、Preload 错误措辞、typed nil 私有检查）。
+> 10. §14 补四组用例（零值 manager、map 所有权、缓存代次、预加载快照 vs 预热）。
 >
 > **rev2 修订（依据 Owner 二轮决策）**：
 > 1. 纳入 `Framework.Preload(dictTypes ...string) error`；`NewFrameworkWithManager` 的 `Init()`
@@ -75,6 +88,18 @@ func NewIsolatedManager(options ManagerOptions) (*DictManager, error)
 **为什么没有 `Enums` 字段**：避免"构造参数 + 注册方法"两套入口。枚举一律
 `m.RegisterEnum(...)`，与包级 API 同名对称。
 
+### 2.1 "已正确初始化"的判据（内部 runtime 绑定状态）
+
+零值 `&DictManager{}` **不是合法实例**：`configCache` / `maskConfigCache` 等 map 为 nil，
+首次翻译或脱敏会 panic（`assignment to entry in nil map`，见 `metacache.go` / `mask_config.go`）。
+本库**不引入惰性初始化**，改为：
+
+- `DictManager` 内部增加私有的 runtime 绑定状态（构造时写入），用于判定"是否已正确构造"；
+- `NewFrameworkWithManager` / 未来接受 manager 的入口统一走同一判据：`nil` 或未初始化 → 返回错误；
+- 该判据**不进入翻译热路径**（只在构造/校验路径使用）；
+- godoc 明确写出："`DictManager` 只能用 `NewDictManager()` 或 `NewIsolatedManager()` 取得；
+  零值不可用，复制 `DictManager` 值同样不受支持。"
+
 ## 3. 实例级注册
 
 ```go
@@ -110,9 +135,16 @@ godoc 必须逐条写明上表（Legacy 的枚举/后端/配置/缓存方法是"
 | `enum == nil` 或空 map（枚举） | 合法：注册空集合（Isolated 下表现为"该枚举无值"） |
 | 其他正常输入 | `nil` |
 
-包级 `RegisterDict` / `RegisterTranslator` / `RegisterEnum` / `RegisterDictTableTranslator` /
-`RegisterDBTranslator` / `RegisterDictTableTwoTranslator` / `RegisterUnWrapper` **签名与行为不变**
-（仍无返回值、仍不校验）——这是有意的历史兼容，文档中注明"包级为宽容风格，实例级为严格风格"。
+**范围限定（rev3 澄清）**：只有**本次新增**的 5 个实例方法返回 `error`。既有方法一律不动：
+
+| 方法 | 是否改动 |
+| --- | --- |
+| 包级 `RegisterDict` / `RegisterTranslator` / `RegisterEnum` / `RegisterDictTableTranslator` / `RegisterDBTranslator` / `RegisterDictTableTwoTranslator` / `RegisterUnWrapper` | **签名与行为完全不变**（仍无返回值、仍不校验、仍为宽容风格） |
+| 既有的 `m.RegisterDict` / `m.RegisterTranslator` / `m.RegisterMaskFormat` / `m.RegisterDictTableTranslator`？ | 既有实例方法保持原签名；**不回头改** |
+| 新增的 `m.RegisterEnum` / `m.RegisterDBTranslator` / `m.RegisterDictTableTranslator` / `m.RegisterDictTableTwoTranslator` / `m.RegisterUnWrapper` | 返回 `error`，严格校验 |
+
+> 说明：`m.RegisterDictTableTranslator` 等"实例级同名方法"是**新增**方法，与包级同名函数共存；
+> 包级函数的签名不会因为新增方法而改变。若某同名方法已存在（当前不存在），则沿用既有签名。
 
 其他语义：
 
@@ -122,6 +154,23 @@ godoc 必须逐条写明上表（Legacy 的枚举/后端/配置/缓存方法是"
 | 重复注册同类后端 | 覆盖 + 换本实例缓存命名空间（Legacy 下即换全局命名空间） |
 | 注册后已翻译过的类型 | 注册枚举/翻译器/解包器会清空本实例元数据缓存（与现有 `RegisterTranslator` 一致） |
 | 并发 | 安全（写时复制），可与翻译并发 |
+
+### 3.1 可变 map 的所有权（rev3 新增）
+
+`RegisterDict` / `GetDict` / `RegisterEnum` 都涉及调用方传入或读取的 `map`。若两个实例共享
+同一个 map，外部修改会造成跨实例状态污染。因此按模式区分：
+
+| 操作 | Legacy | Isolated |
+| --- | --- | --- |
+| `RegisterDict` | 保持原行为（**按引用保存**传入 map） | **复制传入 map**（注册后调用方修改不影响实例） |
+| `GetDict` | 保持原行为（**返回内部 map**） | **返回副本** |
+| `RegisterEnum` | 保持包级历史行为（引用保存） | **复制传入 map** |
+| `SetConfig` | 保持历史所有权契约（不复制，调用方不得就地改） | **结构化复制** |
+| `GetConfig` | 包级 `GetConfig` 不变（返回快照，不得就地改） | `m.GetConfig` **返回结构化副本** |
+| 外部对象（`Translator` / `Plugin` / `Middleware` / `CustomCache`） | 引用共享 | **显式引用共享**，并发安全由调用方保证 |
+
+**性能约束**：复制只发生在注册、配置与**主动读取**路径（`GetDict` / `GetConfig`），
+翻译热路径不做任何 map 复制。
 
 ## 4. 配置
 
@@ -136,7 +185,7 @@ func (m *DictManager) GetConfig() *Config             // 返回**结构化副本
 | Isolated `SetConfig(c)` | 先按 §2 规则校验；通过后结构化复制并替换本实例配置；**不影响**包级配置与其他实例 |
 | Isolated `SetConfig(nil)` | 本实例恢复默认配置（包级不变） |
 | Isolated `SetConfig(非法 c)` | 返回 `ErrInvalidConfig` 包装，**当前配置不变** |
-| Legacy `SetConfig(c)` | **等价于包级 `SetConfig`**（影响所有 Legacy 实例），契约同 R1/R2 |
+| Legacy `m.SetConfig(c)` | 目标与包级相同（影响所有 Legacy 实例），但**入口规则不同**：`m.SetConfig` 会先做 §2 校验并结构化复制；包级 `SetConfig` 保持历史契约（不校验、不复制、完整替换） |
 | Isolated `GetConfig()` | 返回结构化副本：修改它不会影响运行时（消除 R1 别名风险）；内部热路径**不经过**这个复制函数 |
 | 结构化复制范围 | `Config` 字段、`PreloadDicts` slice、`Middlewares`/`Plugins` slice、
   `TranslatorFactories` map、`Custom` map 各复制一层；`Cache.CustomCache`、插件、翻译器按引用复制 |
@@ -170,6 +219,17 @@ func (m *DictManager) ClearDictTableTwoCache()
   仍会调用底层 `Clear()`，把**整个存储**清空（包括 Isolated 的键）。命名空间无法阻止整体清空。
   **不承诺**该组合下的强隔离；需要强隔离时请让 Isolated 实例使用独立的缓存对象/前缀视图。
 
+### 5.1 配置变更、后端替换与缓存代次（rev3 新增）
+
+Isolated 实例修改缓存相关配置（`Cache.TTL` / `MaxEntries` / `CustomCache`）、替换后端或清理缓存时：
+
+- 每次后端注册/清理都会发布**新的缓存代次**（沿用现有 nonce 机制，`result_cache.go`）；
+- **在途请求**（已读旧代次快照的翻译）只允许读写旧代次，**不得把旧结果写入新代次**；
+  旧代次条目自然过期或随命名空间不可达而失效；
+- 配置变更（TTL/容量）只影响之后的读写与新建的代次，不追溯重写已缓存条目；
+- 验收要求：并发「`SetConfig` / `Clear*` / 替换后端」与正在执行的查询交叉运行时，
+  新代次中不得出现来自旧库/旧配置的结果（矩阵 §7.1 第 5 项 + 并发用例）。
+
 ## 6. Framework
 
 ```go
@@ -181,7 +241,7 @@ func (f *Framework) Preload(dictTypes ...string) error
 | 场景 | 行为 |
 | --- | --- |
 | `NewFramework(cfg)` | **不变**：Legacy 绑定（`NewDictManager()`）+ 用 `cfg` 做 Init（插件、预加载、内部缓存）；翻译期仍读全局配置 |
-| `NewFrameworkWithManager(m)` | 不做任何配置覆盖：翻译走 `m`，预加载从 `m` 的后端取，包级注册不影响它 |
+| `NewFrameworkWithManager(m)` | 不做任何配置覆盖：翻译走 `m`，预加载从 `m` 的后端取。**包级注册是否影响它取决于 `m` 的模式**：Isolated manager 不受影响；Legacy manager 仍受包级 `Register*` / `SetConfig` 影响（这是 Legacy 的既有语义，Framework 不改变它） |
 | `manager == nil` | 返回 `(nil, ErrInvalidRegistration)` 包装；**不回落 Legacy**（否则等于在门面层重新引入隐式回落） |
 | 零值 `&DictManager{}` | 视为"未注册任何东西的合法空实例"，允许（判据见 §12.2） |
 | `Director`/`Manager()` | 只返回组合的 manager，不暴露内部其他字段 |
@@ -208,6 +268,17 @@ func (f *Framework) Preload(dictTypes ...string) error
 - **不新增** `ClearPreload`、异步预加载、定时刷新、并发预加载选项。
 - 与 `NewFramework(cfg)` 的 `PreloadDicts` 不冲突：那条路径由 `Init()` 执行，语义相同。
 
+**两种语义必须分开理解（rev3 新增）**：
+
+| 语义 | 保证 |
+| --- | --- |
+| 预加载**快照**（`f.Preloaded(dictType, key)`） | 成功加载后**完整覆盖**该字典的快照：数据库新增的键可见、**被删除的键消失** |
+| 结果缓存**预热** | 只是把本次取到的键写进缓存；**不保证**清掉数据库中已删除的旧键的缓存条目 |
+
+因此"预加载成功"**不等于**"结果缓存被完整刷新"。需要后者时显式调用
+`m.ClearDictTableCache()`（或包级 `ClearDictTableCache()`）再预热，并在文档中说明。
+两条语义分别有测试：快照覆盖（删除键后 `Preloaded` 返回 false）、预热后旧缓存仍可能命中。
+
 ## 7. 错误与 nil 语义总表
 
 | 输入/场景 | 结果 |
@@ -220,7 +291,8 @@ func (f *Framework) Preload(dictTypes ...string) error
 | `NewIsolatedManager` 配置非法 | 返回 `(*DictManager)(nil), ErrInvalidConfig` 包装，不返回半初始化实例 |
 | Isolated 未注册后端 + 字段带 `dictTable:` 等标签 | 翻译返回 `"dictTable translator not registered"`（与 Legacy 措辞一致），**不回落全局** |
 | Isolated 枚举为空 + `enum:` 字段 | 沿用 `enum not found` 错误语义（不回落全局） |
-| `NewFrameworkWithManager(nil)` | 用 Legacy manager 构造 |
+| `NewFrameworkWithManager(nil)` | 返回 `(nil, ErrInvalidRegistration)` 包装；**不回落 Legacy** |
+| `NewFrameworkWithManager(&DictManager{})`（未初始化零值） | 同上（判据见 §2.1） |
 | `m.Mask` / `m.Translate` 传非指针 | 现有 `ErrNotPointer` 等不变 |
 
 ## 8. 并发契约
@@ -284,17 +356,50 @@ func (f *Framework) Preload(dictTypes ...string) error
 | 热路径 | 只读内部快照，不调用复制型 `GetConfig()` |
 | `NewFrameworkWithManager` 的 `Init()` | 读所属 Manager 配置快照中的 `Plugins` / `PreloadDicts`，不是空实现 |
 
-### 12.2 仍需在实现 PR 里固定的细节（不影响本次定稿）
+### 12.2 四项细节已定稿（rev3）
 
-1. `ErrInvalidConfig` / `ErrInvalidRegistration` 的具体措辞与是否导出（**本文按"导出两个哨兵错误 + `%w` 包装"设计**）。
-2. `NewFrameworkWithManager` 判断"未正确初始化"的判据：仅判 nil，还是也拒绝零值 `&DictManager{}`
-   （本文建议：仅判 nil；零值实例按"未注册任何东西"的合法空实例处理）。
-3. `f.Preload` 在 Isolated manager 上需要 `DictTableLoader` 后端；后端不支持时的错误措辞。
-4. typed nil 的判定实现（`reflect.ValueOf(x).Kind()` 为 Ptr/Map/Slice/Func/Chan/Interface 且 `IsNil()`）。
+**1）哨兵错误**（导出两个，支持 `errors.Is`）：
+
+```go
+var (
+	ErrInvalidConfig       = errors.New("dict: invalid config")
+	ErrInvalidRegistration = errors.New("dict: invalid registration")
+)
+```
+
+具体错误一律 `fmt.Errorf("... : %w", ErrInvalidConfig)` 形式，包含**操作名 + 失败原因**；
+不要求调用方做字符串匹配。
+
+**2）Manager 初始化判据**：拒绝 `nil` **与未正确初始化的零值** `&DictManager{}`。
+判据来自内部 runtime 绑定状态（构造时写入），不做惰性初始化、不隐式回落（见 §2.1）。
+
+**3）`Preload` 错误**（沿用现有风格，不新增哨兵）：
+
+```
+dictTable translator not registered
+dictTable translator does not support preload (implement DictTableLoader)
+```
+
+**4）typed nil 检查**：统一私有函数，仅用于构造、配置校验与注册路径，不进翻译热路径：
+
+```go
+func isNilInterface(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Ptr, reflect.Slice:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+```
 
 ## 13. 完整 API 清单（v1.4.0 新增/变更）
 
-### 13.1 新增导出（14 项）
+### 13.1 新增导出（20 项）
 
 ```go
 // 构造
@@ -330,8 +435,12 @@ func (f *Framework) Manager() *DictManager
 func (f *Framework) Preload(dictTypes ...string) error
 ```
 
-统计口径（`tools/apibaseline` 行数）：预计 **+17 行**（14 项声明，其中 `ManagerOptions` 与错误哨兵各 1 行，
-接口方法按行计）。**实施前以工具实测为准，并写进 PR 描述。**
+**计数口径**：上面共 **20 项**（1 个类型 + 1 个构造 + 2 个哨兵错误 + 5 个注册方法 +
+2 个配置方法 + 6 个缓存方法 + 1 个 Framework 构造 + 1 个 `Manager()` + 1 个 `Preload`）。
+
+`tools/apibaseline` 的行数增量**不在文档里预估**：实现 PR 必须贴出
+`go run ./tools/apibaseline -dir . | diff -u tools/apibaseline/baseline-v1.3.3.txt -` 的真实输出，
+以结构化 Diff 为准（行数受方法集展开影响，预估没有意义）。
 
 ### 13.2 签名/行为不变（明确不动）
 
@@ -347,6 +456,15 @@ func (f *Framework) Preload(dictTypes ...string) error
 | 并发 | `tests/audit/isolated_race_test.go` | 实例级注册/翻译/清缓存并发（`-race`，默认 CI） |
 | 兼容回归 | `tests/audit/behavior_test.go`（已存在） | Legacy 行为必须继续全绿 |
 | Framework | `tests/audit/framework_contract_test.go` | `NewFrameworkWithManager` 错误路径、`Manager()`、`Preload` 覆盖/失败语义、`Init` 读 manager 配置 |
-| API 基线 | `tools/apibaseline` | 实现后预期 +17 行，其余 0 差异 |
+| API 基线 | `tools/apibaseline` | 只允许出现清单内的新增行，其余必须 0 差异（以实际 Diff 为准） |
 
 **每个新增 API 至少覆盖**：正常路径、错误路径、并发路径、与 Legacy 的对照（同一断言在两模式下取相反结果）。
+
+补充用例（rev3）：
+
+| 用例 | 断言 |
+| --- | --- |
+| 零值 manager | `NewFrameworkWithManager(&DictManager{})` 返回错误；不 panic |
+| 可变 map 所有权 | Isolated 注册后修改原 map 不影响实例；`GetDict` 副本改动不回写；Legacy 保持引用语义 |
+| 配置/缓存代次 | 并发 `SetConfig`/`Clear*`/替换后端与在途查询交叉，新代次无旧结果 |
+| 预加载 vs 预热 | 删除数据库键后 `Preloaded` 为 false；但结果缓存仍可能命中旧值（两条断言分开写） |

@@ -1,9 +1,9 @@
 # ADR 0002：运行时隔离契约 —— Legacy / Isolated 两种显式模式
 
-- 状态：**提议（proposed，rev4）—— 契约已按二轮决策定稿，待最终复核后转 Accepted**
-- 日期：2026-12-13（rev1）/ rev2（Legacy/Isolated 显式模式）/ rev3（缓存作用域与 API 草案）/ rev4（四项决策定稿：`Preload` 纳入、`NewFrameworkWithManager` 返回 error、实例级注册返回 error、解包器作用域修正）
-- 相关：[架构可行性评估 rev2](../architecture-assessment-v1.4.md)、[ADR 0001](0001-stay-single-package.md)、[roadmap](../roadmap.md)
-- 决策者：maintainer（待批）
+- 状态：**已接受（Accepted，rev5）—— 契约（[api-contract-v1.4.md](../api-contract-v1.4.md) rev3）已定稿，进入 P1–P5 实施**
+- 日期：2026-12-13（rev1）/ rev2（Legacy/Isolated 显式模式）/ rev3（缓存作用域与 API 草案）/ rev4（四项决策定稿）/ **rev5（Accepted：三轮复审通过，契约 rev3 定稿）**
+- 相关：[架构可行性评估 rev3](../architecture-assessment-v1.4.md)、[ADR 0001](0001-stay-single-package.md)、[roadmap](../roadmap.md)
+- 决策者：maintainer（Owner 已批，三轮复审通过）
 
 ## 背景
 
@@ -131,6 +131,13 @@ func (f *Framework) Preload(dictTypes ...string) error
 - `Framework` 对象同时存在两个构造入口，文档与示例需要明确分工。
 - 缓存命名空间 + 实例级失效需要新的测试维度（共享 `CustomCache` 的隔离性）。
 - 维护成本上升：每个实例化能力都要有 Legacy/Isolated 双向测试。
+
+## 验收状态
+
+- 三轮评审意见已全部落入契约 rev3：作用域按真实所有权、错误契约（两个哨兵 + `%w`）、
+  nil / typed nil / 零值 manager 拒绝、可变 map 复制、缓存代次语义、预加载快照 vs 预热。
+- 本 ADR 转为 Accepted；实现按 P1–P5 推进，**每阶段独立 PR、独立验收**，
+  不发布部分隔离的中间版本。
 
 ## 实施前置条件
 
