@@ -1,6 +1,6 @@
 # dict-trans 高性能翻译框架
 
-本页描述现有 Framework 包装层。维护范围不包含补齐历史扩展设想；以 [README 的当前执行边界](README_zh.md#框架模式高级功能) 为准。
+本页描述现有 Framework 包装层。维护范围不包含补齐历史扩展设想；以 [README 的当前执行边界](../README_zh.md#框架模式高级功能) 为准。
 
 注意：`MaxConcurrency` 已接入并行 worker 数（`<= 0` 时按 `GOMAXPROCS`，每个 worker 至少 256 个元素）；`DBPoolSize`、`BatchOptions.Concurrency` 仍不控制数据库连接池；`TranslateOptions` 仅 `Strategy` 被 `Framework.Translate` 消费。`Plugin.Execute` 和已注册工厂不自动调用，中间件是调用级钩子（字段信息不会自动填充）。下方接口示意不能视为这些能力已接通。
 
@@ -248,7 +248,7 @@ dict.TranslateBatch(&items, options)
 
 ## 📊 性能验证
 
-使用仓库中的可运行基准，见 [README](README.md#performance)。数据库语句数由具体后端实现决定，一次批查接口调用不等于一次 SQL；不承诺固定加速比。
+使用仓库中的可运行基准，见 [README](../README.md#performance)。数据库语句数由具体后端实现决定，一次批查接口调用不等于一次 SQL；不承诺固定加速比。
 
 ## 🎨 最佳实践
 

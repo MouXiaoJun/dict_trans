@@ -31,5 +31,5 @@ go run main.go
 
 ## 更多信息
 
-查看 [FRAMEWORK.md](../../FRAMEWORK.md) 了解完整的框架文档。
+查看 [docs/framework.md](../../docs/framework.md) 了解完整的框架文档。
 

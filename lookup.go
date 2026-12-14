@@ -1,0 +1,180 @@
+package dict
+
+import (
+	"context"
+	"fmt"
+	"sync/atomic"
+)
+
+// ---------------------------------------------------------------------------
+// lookupManager：一类 DB 后端（db / dictTable / dictTableTwo）= 已注册后端 + 结果缓存
+// parts 是查找分组（dictTable：[dictType]；db：[table, keyField, valueField]），key 是字典键
+// ---------------------------------------------------------------------------
+
+type lookupManager struct {
+	name         string
+	backend      atomic.Pointer[lookupBackend] // 用户注册的后端，写时整体替换
+	cacheEnabled atomic.Bool
+}
+
+// lookupBackend 把三类后端接口统一成 one / many / load 三个能力；many / load 为 nil 表示不支持
+type lookupBackend struct {
+	cache *resultCache // 与后端一起发布；旧请求只能写入旧代缓存
+	one   func(ctx context.Context, parts []string, key string) (string, error)
+	many  func(ctx context.Context, parts []string, keys []string) (map[string]string, error)
+	load  func(ctx context.Context, parts []string) (map[string]string, error)
+}
+
+func newLookupManager(name string) *lookupManager {
+	m := &lookupManager{name: name}
+	m.cacheEnabled.Store(true)
+	return m
+}
+func (m *lookupManager) register(b *lookupBackend) {
+	b.cache = newResultCache(m.name, &m.cacheEnabled)
+	m.backend.Store(b)
+}
+
+// clear 只切换本类命名空间，不调用共享 CustomCache.Clear。
+func (m *lookupManager) clear() {
+	for {
+		old := m.backend.Load()
+		if old == nil {
+			return
+		}
+		next := *old
+		next.cache = newResultCache(m.name, &m.cacheEnabled)
+		if m.backend.CompareAndSwap(old, &next) {
+			return
+		}
+	}
+}
+
+// lookupResultKey 按后端快照隔离本次调用的批查结果；空字符串也代表已查过。
+type lookupResultKey struct {
+	backend *lookupBackend
+	group   string
+	key     string
+}
+
+func (m *lookupManager) lookup(ctx context.Context, group string, parts []string, key string, results map[lookupResultKey]string) (string, error) {
+	b := m.backend.Load()
+	if b == nil {
+		return "", fmt.Errorf("%s translator not registered", m.name)
+	}
+	if value, ok := results[lookupResultKey{b, group, key}]; ok {
+		return value, nil
+	}
+	cacheKey := cacheGroup([]string{group, key})
+	if v, ok := b.cache.get(cacheKey); ok {
+		return v, nil
+	}
+	v, err := b.one(ctx, parts, key)
+	if err != nil {
+		return "", err
+	}
+	b.cache.set(cacheKey, v)
+	return v, nil
+}
+
+// lookupDirect 走一次真实后端查询，完全不读也不写结果缓存（TranslateWithOptions(SkipCache)）。
+// results 只用于同一次调用内的去重，不跨调用保留。
+func (m *lookupManager) lookupDirect(ctx context.Context, parts []string, key string, results map[lookupResultKey]string) (string, error) {
+	b := m.backend.Load()
+	if b == nil {
+		return "", fmt.Errorf("%s translator not registered", m.name)
+	}
+	group := cacheGroup(parts)
+	rk := lookupResultKey{b, group, key}
+	if v, ok := results[rk]; ok {
+		return v, nil
+	}
+	v, err := b.one(ctx, parts, key)
+	if err != nil {
+		return "", err
+	}
+	if results != nil {
+		results[rk] = v
+	}
+	return v, nil
+}
+
+// prefetch 批量预热：只查未命中缓存的 key；后端不支持批量则什么都不做（后续按单 key 走）。
+// skipCache=true 时只填本次调用的 results，不读也不写结果缓存。
+func (m *lookupManager) prefetch(ctx context.Context, group string, parts []string, keys []string, results map[lookupResultKey]string, skipCache bool) error {
+	b := m.backend.Load()
+	if b == nil || b.many == nil {
+		return nil
+	}
+	opt := NewBatchQueryOptimizer()
+	seen := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		resultKey := lookupResultKey{b, group, k}
+		if _, ok := results[resultKey]; ok {
+			continue
+		}
+		cacheKey := cacheGroup([]string{group, k})
+		if !skipCache {
+			if v, ok := b.cache.get(cacheKey); ok {
+				results[resultKey] = v
+				continue
+			}
+		}
+		opt.AddQuery(group, k, func(v string, err error) {
+			if err == nil {
+				results[resultKey] = v
+				if !skipCache {
+					b.cache.set(cacheKey, v)
+				}
+			}
+		})
+	}
+	var batchErr error
+	opt.ExecuteBatch(group, func(ks []string) (map[string]string, error) {
+		res, err := b.many(ctx, parts, ks)
+		batchErr = err
+		return res, err
+	})
+	return batchErr
+}
+
+// preload 预加载整个分组
+func (m *lookupManager) preload(ctx context.Context, parts []string) (map[string]string, error) {
+	b := m.backend.Load()
+	if b == nil || b.load == nil {
+		return nil, fmt.Errorf("%s translator does not support preload (implement DictTableLoader)", m.name)
+	}
+	group := cacheGroup(parts)
+	data, err := b.load(ctx, parts)
+	if err != nil {
+		return nil, err
+	}
+	for k, v := range data {
+		b.cache.set(cacheGroup([]string{group, k}), v)
+	}
+	return data, nil
+}
+
+// ---------------------------------------------------------------------------
+// lookupTranslator：挂在字段上的翻译器（一个 struct tag 对应一个），实现 Translator + ContextTranslator
+// ---------------------------------------------------------------------------
+
+type lookupTranslator struct {
+	mgr   *lookupManager
+	parts []string // dictTable：[dictType]；db：[table, keyField, valueField]
+	group string   // cacheGroup(parts)，预先算好
+}
+
+func newLookupTranslator(mgr *lookupManager, parts ...string) *lookupTranslator {
+	return &lookupTranslator{mgr: mgr, parts: parts, group: cacheGroup(parts)}
+}
+func (t *lookupTranslator) Translate(value any, fieldName string, tagValue string) (string, error) {
+	return t.TranslateContext(context.Background(), value, fieldName, tagValue)
+}
+func (t *lookupTranslator) TranslateContext(ctx context.Context, value any, _ string, _ string) (string, error) {
+	return t.mgr.lookup(ctx, t.group, t.parts, fmt.Sprintf("%v", value), nil)
+}
