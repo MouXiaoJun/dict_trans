@@ -91,7 +91,25 @@ func (f *Framework) Init() error {
 		f.cache = NewMemoryCache(cfg.Cache.MaxEntries)
 	}
 
-	// 初始化插件：传入 Custom 的**副本**，防止插件修改内部配置状态
+	if f.config != nil {
+		// Legacy 入口：**保持历史行为**——插件拿到的是配置里的原始 Custom map
+		// （旧实现就有这个"插件间通过 Custom 传参"的用法），也不跳过 nil 插件。
+		for _, plugin := range cfg.Extensions.Plugins {
+			if err := plugin.Init(cfg.Custom); err != nil {
+				return fmt.Errorf("初始化插件 %s 失败: %v", plugin.Name(), err)
+			}
+		}
+		// 历史行为：PreloadDicts 逐项加载，不跳过空字符串
+		for _, dictType := range cfg.Performance.PreloadDicts {
+			if err := f.preloadOne(dictType); err != nil {
+				return fmt.Errorf("预加载字典 %s 失败: %w", dictType, err)
+			}
+		}
+		return nil
+	}
+
+	// WithManager 入口（新契约）：插件拿到 Custom 的**副本**，无法污染内部配置；
+	// 预加载跳过空名。
 	for _, plugin := range cfg.Extensions.Plugins {
 		if isNilInterface(plugin) {
 			continue
@@ -100,8 +118,6 @@ func (f *Framework) Init() error {
 			return fmt.Errorf("初始化插件 %s 失败: %v", plugin.Name(), err)
 		}
 	}
-
-	// 预加载：走所属 manager 的字典表后端（不是包级单例）
 	if err := f.Preload(cfg.Performance.PreloadDicts...); err != nil {
 		return err
 	}
@@ -117,23 +133,28 @@ func (f *Framework) Init() error {
 // 注意：预加载快照是"完整覆盖"，但结果缓存预热**不等于**完整刷新——数据库中已删除的键
 // 的旧缓存条目不会被这次预热清掉，需要显式 ClearDictTableCache()。
 func (f *Framework) Preload(dictTypes ...string) error {
-	if len(dictTypes) == 0 {
-		return nil
-	}
 	for _, dictType := range dictTypes {
 		if dictType == "" {
-			continue
+			continue // 新入口跳过空名；Legacy Init 走 preloadOne，不跳过（保持历史行为）
 		}
-		// 走所属 manager 的当前代后端（Isolated 的后端在 runtimeState 里）
-		data, err := f.manager.preloadDictTable(context.Background(), dictType)
-		if err != nil {
+		if err := f.preloadOne(dictType); err != nil {
 			return fmt.Errorf("预加载字典 %s 失败: %w", dictType, err)
 		}
-		if f.manager.mode() == modeIsolated {
-			data = copyStringMap(data) // 快照所有权归本实例
-		}
-		f.preloader.publish(dictType, data)
 	}
+	return nil
+}
+
+// preloadOne 加载单个字典类型并发布快照（成功后覆盖，失败保留旧快照）。
+func (f *Framework) preloadOne(dictType string) error {
+	// 走所属 manager 的当前代后端（Isolated 的后端在 runtimeState 里）
+	data, err := f.manager.preloadDictTable(context.Background(), dictType)
+	if err != nil {
+		return err
+	}
+	if f.manager.mode() == modeIsolated {
+		data = copyStringMap(data) // 快照所有权归本实例
+	}
+	f.preloader.publish(dictType, data)
 	return nil
 }
 
