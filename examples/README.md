@@ -170,3 +170,10 @@ func main() {
 
 查看各个子目录中的示例代码，每个示例都有详细的注释说明。
 
+## isolated — 隔离实例（v1.4.0）
+
+多租户 / 多数据源：每个 `NewIsolatedManager` 独占枚举、DB 后端与配置，包级注册不影响它。
+
+```bash
+go run ./isolated
+```
