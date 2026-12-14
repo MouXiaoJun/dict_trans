@@ -444,3 +444,72 @@ func (customStrategy) Translate(ctx *dict.TranslateContext) error {
 	}
 	return nil
 }
+
+// D5 回归：命名默认策略路径上，Parallel 选项必须真正生效（与普通路径一致）。
+func TestDefaultStrategyHonorsParallelOption(t *testing.T) {
+	var inFlight, peak int64
+	f := dict.NewFramework(nil)
+	f.RegisterTranslator("audit_d5_parallel", dict.TranslatorFunc(func(any, string, string) (string, error) {
+		cur := atomic.AddInt64(&inFlight, 1)
+		for {
+			old := atomic.LoadInt64(&peak)
+			if cur <= old || atomic.CompareAndSwapInt64(&peak, old, cur) {
+				break
+			}
+		}
+		for i := 0; i < 20000; i++ { // 拉长窗口，让并发可见
+			_ = i
+		}
+		atomic.AddInt64(&inFlight, -1)
+		return "ok", nil
+	}))
+	f.Strategies.SetDefaultStrategy(&dict.DefaultTranslateStrategy{})
+
+	type row struct {
+		Code     string `translate:"audit_d5_parallel" dictField:"CodeName"`
+		CodeName string
+	}
+	items := make([]row, 1024)
+	for i := range items {
+		items[i].Code = "x"
+	}
+	t.Cleanup(func() { atomic.StoreInt64(&peak, 0) })
+
+	if err := f.Translate(&items, &dict.TranslateOptions{Strategy: "named", Parallel: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := atomic.LoadInt64(&peak); got < 2 {
+		t.Fatalf("命名默认策略路径未应用 Parallel：并发峰值 = %d", got)
+	}
+	if items[0].CodeName != "ok" {
+		t.Fatalf("翻译未生效: %q", items[0].CodeName)
+	}
+}
+
+// D5 回归：命名默认策略路径上，SkipCache 必须真正绕过结果缓存。
+func TestDefaultStrategyHonorsSkipCacheOption(t *testing.T) {
+	be := newBackend()
+	dict.RegisterDictTableTranslator(be)
+	dict.ClearDictTableCache()
+	t.Cleanup(dict.ClearDictTableCache)
+
+	f := dict.NewFramework(nil)
+	f.Strategies.SetDefaultStrategy(&dict.DefaultTranslateStrategy{})
+
+	if err := f.Translate(&tableRow{Sex: "1"}, &dict.TranslateOptions{Strategy: "named"}); err != nil {
+		t.Fatal(err)
+	}
+	before := be.queries()
+
+	// 带 SkipCache：即使缓存里有值也必须重新回源
+	r := &tableRow{Sex: "1"}
+	if err := f.Translate(r, &dict.TranslateOptions{Strategy: "named", SkipCache: true}); err != nil {
+		t.Fatal(err)
+	}
+	if be.queries() == before {
+		t.Fatal("命名默认策略路径未应用 SkipCache：仍然命中缓存")
+	}
+	if r.SexName != "男" {
+		t.Fatalf("翻译结果: %q", r.SexName)
+	}
+}

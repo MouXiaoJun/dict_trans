@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 
 	dict "github.com/MouXiaoJun/dict_trans"
 )
@@ -63,3 +64,66 @@ func TestRaceD4StrategyManagerRegistration(t *testing.T) {
 	}()
 	wg.Wait()
 }
+
+// D4 补充：SetDefaultStrategy 与 GetStrategy 的并发读写。
+func TestRaceD4SetDefaultStrategyConcurrent(t *testing.T) {
+	f := dict.NewFramework(nil)
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 300; i++ {
+			f.Strategies.SetDefaultStrategy(&dict.DefaultTranslateStrategy{})
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 300; i++ {
+			f.Strategies.RegisterStrategy(namedStrategy{})
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 300; i++ {
+			_ = f.Strategies.GetStrategy("race-named")
+			_ = f.Strategies.GetStrategy("missing")
+		}
+	}()
+	wg.Wait()
+}
+
+type namedStrategy struct{}
+
+func (namedStrategy) Name() string                           { return "race-named" }
+func (namedStrategy) Translate(*dict.TranslateContext) error { return nil }
+
+// 锁重入回归：Name() 内部回调同一个 StrategyManager，旧实现持锁调用会自死锁。
+func TestStrategyRegisterDoesNotHoldLockDuringName(t *testing.T) {
+	sm := dict.NewStrategyManager()
+	sm.SetDefaultStrategy(&dict.DefaultTranslateStrategy{})
+
+	st := reentrantName{sm: sm}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sm.RegisterStrategy(st) // 旧实现：Name() 在锁内调用 → 死锁
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("RegisterStrategy 在持锁期间调用了 Name()，导致锁重入死锁")
+	}
+	if got := sm.GetStrategy("reentrant-name"); got == nil {
+		t.Fatal("注册未生效")
+	}
+}
+
+type reentrantName struct{ sm *dict.StrategyManager }
+
+func (r reentrantName) Name() string {
+	_ = r.sm.GetStrategy("anything") // 若当前持锁，这里会永久阻塞
+	return "reentrant-name"
+}
+
+func (r reentrantName) Translate(*dict.TranslateContext) error { return nil }

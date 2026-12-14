@@ -17,16 +17,17 @@ func NewPreloadManager() *PreloadManager {
 	}
 }
 
-// Preload 预加载字典
+// Preload 预加载字典。
+// loader 在锁外执行：它通常是数据库查询，持锁调用既拉长锁持有时间，
+// 也可能在 loader 内部回调本结构体时自死锁。
 func (p *PreloadManager) Preload(dictType string, loader func() (map[string]string, error)) error {
-	p.mutex.Lock()
-	defer p.mutex.Unlock()
-
 	data, err := loader()
 	if err != nil {
 		return err
 	}
 
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
 	p.preloaded[dictType] = data
 	return nil
 }

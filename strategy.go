@@ -25,11 +25,13 @@ func NewStrategyManager() *StrategyManager {
 	}
 }
 
-// RegisterStrategy 注册策略
+// RegisterStrategy 注册策略。
+// 先在锁外取出策略名：Name() 由调用方实现，持锁调用它有锁重入（自死锁）风险。
 func (s *StrategyManager) RegisterStrategy(strategy TranslateStrategy) {
+	name := strategy.Name()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.strategies[strategy.Name()] = strategy
+	s.strategies[name] = strategy
 }
 
 // SetDefaultStrategy 设置默认策略

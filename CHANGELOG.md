@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   与包文档 "all functions are safe for concurrent use" 的承诺一致；读路径一次原子 Load。
 - **`StrategyManager` 无并发保护**（D4）：`Framework.Strategies` 是公开字段，注册与读取并发会
   data race。现在读走 `RLock`、注册/设置默认走 `Lock`。
+- **持锁调用用户代码（锁重入风险，D4 同类）**：`StrategyManager.RegisterStrategy` 原实现在锁内调用
+  `strategy.Name()`、`RegisterTranslatorFactory` 在配置锁内调用 `factory.Type()`、
+  `PreloadManager.Preload` 在锁内执行 `loader`（通常是数据库查询）。现在三者都改为**先在锁外
+  取得用户实现的返回值 / 执行回调**，再持锁更新内部状态，避免自死锁与长时间持锁。
 - **`DefaultTranslateStrategy` 绕过所属 Framework 的 manager**（D5）：命名默认策略原先直接调用
   `defaultManager`，导致"在 Framework 上注册的字典/翻译器 + 命名策略"翻译为空。现在
   `Framework.Translate` 解析到内置默认策略时，走与该 Framework 普通翻译**完全相同的那次调用**，
