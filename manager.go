@@ -17,7 +17,8 @@ type DictManager struct {
 	maskConfigCache map[reflect.Type]*maskConfig    // 脱敏配置缓存（独立于翻译配置）
 	maskConfigMutex sync.RWMutex                    // 脱敏配置缓存互斥锁
 	rt              *managerRuntime                 // 运行模式与实例配置；nil 表示零值实例（不可用）
-	cfgPublishMu    sync.Mutex                      // 串行化"配置快照 + 缓存代次"的一致性发布（仅写路径）
+	state           atomic.Pointer[runtimeState]    // Isolated 当前代（配置 + 缓存策略）；Legacy 为 nil
+	stateMu         sync.Mutex                      // 串行化所有状态发布（SetConfig / 注册 / 清缓存）
 	enums           *EnumTranslator                 // 枚举解析：Legacy → 全局单例，Isolated → 本实例
 	lookups         [lookupKindCount]*lookupManager // db / dictTable / dictTableTwo：同上
 }

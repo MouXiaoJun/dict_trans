@@ -52,7 +52,7 @@ var (
 
 // RegisterDBTranslator 注册数据库翻译器（可选实现 DBContextTranslator / DBBatchTranslator）
 func RegisterDBTranslator(translator DBTranslator) {
-	defaultDBTranslatorManager.register(dbBackendOf(translator))
+	defaultDBTranslatorManager.register(dbBackendOf(translator), nil)
 }
 
 // EnableDBCache 启用 / 禁用数据库翻译结果缓存
@@ -101,7 +101,7 @@ func dictTableBackend(translator interface {
 
 // RegisterDictTableTranslator 注册字典表翻译器（可选实现 DictTableContextTranslator / DictTableBatchTranslator / DictTableLoader）
 func RegisterDictTableTranslator(translator DictTableTranslator) {
-	defaultDictTableManager.register(dictTableBackend(translator))
+	defaultDictTableManager.register(dictTableBackend(translator), nil)
 }
 
 // EnableDictTableCache 启用 / 禁用字典表翻译结果缓存
@@ -115,7 +115,7 @@ func createDictTableTranslator(dictType string) Translator {
 
 // RegisterDictTableTwoTranslator 注册双表字典翻译器（可选实现 DictTableContextTranslator / DictTableBatchTranslator / DictTableLoader）
 func RegisterDictTableTwoTranslator(translator DictTableTwoTranslator) {
-	defaultDictTableTwoManager.register(dictTableBackend(translator))
+	defaultDictTableTwoManager.register(dictTableBackend(translator), nil)
 }
 
 // EnableDictTableTwoCache 启用 / 禁用双表字典翻译结果缓存

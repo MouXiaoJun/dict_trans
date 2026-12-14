@@ -379,3 +379,168 @@ func TestP2InstanceCacheSwitch(t *testing.T) {
 	legacy.EnableDictTableCache(true)
 	_ = context.Background
 }
+
+// P0-01 回归：SetConfig 之后再（重新）注册后端，必须使用**当前代**策略，
+// 不能退回构造期的初始策略（旧存储 / 旧 TTL / 旧开关）。
+func TestP2RegisterAfterSetConfigUsesCurrentPolicy(t *testing.T) {
+	store1, store2 := newRecCache(), newRecCache()
+	be := newCtl(map[string]map[string]string{"p2_gen2": {"1": "值"}})
+
+	base := *dict.GetConfig()
+	base.Cache.Enabled = true
+	base.Cache.TTL = 60
+	base.Cache.CustomCache = store1
+
+	m, err := dict.NewIsolatedManager(dict.ManagerOptions{Config: &base})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.RegisterDictTableTranslator(be); err != nil {
+		t.Fatal(err) // 注册时用初始策略（store1 / TTL 60）
+	}
+
+	cfg := m.GetConfig()
+	cfg.Cache.CustomCache = store2
+	cfg.Cache.TTL = 7
+	if err := m.SetConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	// SetConfig 之后重新注册后端：必须用 store2 / TTL 7
+	if err := m.RegisterDictTableTranslator(be); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Translate(&genRow{Sex: "1"}); err != nil {
+		t.Fatal(err)
+	}
+	d2, ttl2 := store2.snapshot()
+	d1, _ := store1.snapshot()
+	if len(d2) == 0 {
+		t.Fatalf("重新注册后端后应写入新存储，新存储 0 条、旧存储 %d 条", len(d1))
+	}
+	for k := range d2 {
+		if ttl2[k] != 7 {
+			t.Fatalf("重新注册后端应使用当前 TTL 7，实际 %d", ttl2[k])
+		}
+	}
+}
+
+// SetConfig 之后**首次**注册后端，也要用新策略。
+func TestP2FirstRegisterAfterSetConfigUsesNewPolicy(t *testing.T) {
+	store1, store2 := newRecCache(), newRecCache()
+	be := newCtl(map[string]map[string]string{"p2_gen2": {"1": "值"}})
+
+	base := *dict.GetConfig()
+	base.Cache.Enabled = true
+	base.Cache.TTL = 60
+	base.Cache.CustomCache = store1
+	m, err := dict.NewIsolatedManager(dict.ManagerOptions{Config: &base})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := m.GetConfig()
+	cfg.Cache.CustomCache = store2
+	cfg.Cache.TTL = 9
+	if err := m.SetConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.RegisterDictTableTranslator(be); err != nil { // 首次注册发生在 SetConfig 之后
+		t.Fatal(err)
+	}
+	if err := m.Translate(&genRow{Sex: "1"}); err != nil {
+		t.Fatal(err)
+	}
+	d2, ttl2 := store2.snapshot()
+	if len(d2) == 0 {
+		t.Fatal("应写入新存储")
+	}
+	for k := range d2 {
+		if ttl2[k] != 9 {
+			t.Fatalf("应使用新 TTL 9，实际 %d", ttl2[k])
+		}
+	}
+	if d1, _ := store1.snapshot(); len(d1) != 0 {
+		t.Fatalf("不得写入旧存储，实际 %d 条", len(d1))
+	}
+}
+
+// SetConfig × RegisterBackend / ClearCache / Translate 交错：任何时刻缓存写入都必须
+// 使用"该请求所处代次"的策略，不得出现旧策略覆盖新代次。
+func TestP2StatePublishInterleaving(t *testing.T) {
+	store1, store2 := newRecCache(), newRecCache()
+	be := newCtl(map[string]map[string]string{"p2_gen2": {"1": "值"}})
+	base := *dict.GetConfig()
+	base.Cache.Enabled = true
+	base.Cache.TTL = 60
+	base.Cache.CustomCache = store1
+
+	m, err := dict.NewIsolatedManager(dict.ManagerOptions{Config: &base})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.RegisterDictTableTranslator(be); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := m.GetConfig()
+	cfg.Cache.CustomCache = store2
+	cfg.Cache.TTL = 3
+
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	wg.Add(3)
+	go func() { // 反复 SetConfig（切换 60/store1 ↔ 3/store2）
+		defer wg.Done()
+		for i := 0; i < 50; i++ {
+			_ = m.SetConfig(cfg)
+			c := m.GetConfig()
+			c.Cache.CustomCache = store1
+			c.Cache.TTL = 60
+			_ = m.SetConfig(c)
+		}
+		close(stop)
+	}()
+	go func() { // 反复重新注册后端
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			_ = m.RegisterDictTableTranslator(be)
+		}
+	}()
+	go func() { // 反复清缓存 + 翻译
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			m.ClearDictTableCache()
+			_ = m.Translate(&genRow{Sex: "1"})
+		}
+	}()
+	wg.Wait()
+
+	// 最终状态：SetConfig 已切回 store1/60，再注册一次后端并翻译，必须落 store1/60
+	if err := m.RegisterDictTableTranslator(be); err != nil {
+		t.Fatal(err)
+	}
+	m.ClearDictTableCache()
+	if err := m.Translate(&genRow{Sex: "1"}); err != nil {
+		t.Fatal(err)
+	}
+	d1, ttl1 := store1.snapshot()
+	if len(d1) == 0 {
+		t.Fatal("最终代次应写入 store1")
+	}
+	for k := range d1 {
+		if ttl1[k] != 60 {
+			t.Fatalf("最终代次应使用 TTL 60，实际 %d", ttl1[k])
+		}
+	}
+}

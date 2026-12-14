@@ -27,9 +27,6 @@ type lookupManager struct {
 	cacheEnabled atomic.Bool
 	// cfg 提供"本管理器所属实例"的配置视图（Legacy 动态读取）。
 	cfg func() *Config
-	// policy 非 nil 表示本管理器属于 Isolated 实例：新代次冻结该策略快照，
-	// 之后的配置变更只能通过换代次生效，旧代次永远用旧策略。
-	policy *cachePolicy
 }
 
 // lookupBackend 把三类后端接口统一成 one / many / load 三个能力；many / load 为 nil 表示不支持
@@ -48,8 +45,11 @@ func newLookupManager(name string, cfg func() *Config) *lookupManager {
 	m.cacheEnabled.Store(true)
 	return m
 }
-func (m *lookupManager) register(b *lookupBackend) {
-	b.cache = m.newCache(m.policy)
+
+// register 发布后端快照：policy 非 nil 时冻结该策略（Isolated），nil 表示动态读取（Legacy）。
+// 策略必须由调用方从**当前代状态**取得，避免"重新注册后端又用回旧策略"。
+func (m *lookupManager) register(b *lookupBackend, policy *cachePolicy) {
+	b.cache = m.newCache(policy)
 	m.backend.Store(b)
 }
 

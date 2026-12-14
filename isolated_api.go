@@ -42,7 +42,7 @@ func (dm *DictManager) RegisterDBTranslator(translator DBTranslator) error {
 	if !dm.ready() {
 		return errUninitialized()
 	}
-	dm.lookups[lookupDB].register(dbBackendOf(translator))
+	dm.registerBackend(lookupDB, dbBackendOf(translator))
 	return nil
 }
 
@@ -55,7 +55,7 @@ func (dm *DictManager) RegisterDictTableTranslator(translator DictTableTranslato
 	if !dm.ready() {
 		return errUninitialized()
 	}
-	dm.lookups[lookupDictTable].register(dictTableBackend(translator))
+	dm.registerBackend(lookupDictTable, dictTableBackend(translator))
 	return nil
 }
 
@@ -68,7 +68,7 @@ func (dm *DictManager) RegisterDictTableTwoTranslator(translator DictTableTwoTra
 	if !dm.ready() {
 		return errUninitialized()
 	}
-	dm.lookups[lookupDictTableTwo].register(dictTableBackend(translator))
+	dm.registerBackend(lookupDictTableTwo, dictTableBackend(translator))
 	return nil
 }
 
@@ -103,33 +103,77 @@ func (dm *DictManager) EnableDictTableTwoCache(enabled bool) {
 
 // ClearDBCache 使 `db:` 结果缓存失效（切换本管理层级的缓存代次）。
 // Legacy：等价包级 ClearDBCache（影响所有 Legacy 实例）；Isolated：仅本实例。
-func (dm *DictManager) ClearDBCache() { dm.lookups[lookupDB].clear(dm.currentPolicy()) }
+func (dm *DictManager) ClearDBCache() { dm.clearBackend(lookupDB) }
 
 // ClearDictTableCache 使 `dictTable:` 结果缓存失效。作用域同上。
-func (dm *DictManager) ClearDictTableCache() { dm.lookups[lookupDictTable].clear(dm.currentPolicy()) }
+func (dm *DictManager) ClearDictTableCache() { dm.clearBackend(lookupDictTable) }
 
 // ClearDictTableTwoCache 使 `dictTableTwo:` 结果缓存失效。作用域同上。
-func (dm *DictManager) ClearDictTableTwoCache() {
-	dm.lookups[lookupDictTableTwo].clear(dm.currentPolicy())
-}
+func (dm *DictManager) ClearDictTableTwoCache() { dm.clearBackend(lookupDictTableTwo) }
 
-// currentPolicy 返回本实例当前代次应使用的缓存策略：
-// Isolated 冻结当前配置快照（此后不再读配置），Legacy 保持动态读取（返回 nil）。
+// currentPolicy 返回本实例当前代的缓存策略（Legacy 返回 nil，表示保持动态读取）。
 func (dm *DictManager) currentPolicy() *cachePolicy {
 	if !dm.ready() || dm.rt.mode == modeLegacy {
 		return nil
 	}
-	return policyOf(dm.config().Cache)
+	st := dm.state.Load()
+	if st == nil {
+		panic("dict: isolated manager runtime state is nil (invariant violated)")
+	}
+	return st.policy
 }
 
-// rotateResultCaches 用给定配置快照换代次：三类缓存全部换成冻结策略的新代次。
-func (dm *DictManager) rotateResultCaches(cfg *Config) {
+// publishStateLocked 在 stateMu 下发布新的一代状态，并用**同一代**策略轮换三类缓存代次。
+// 调用方必须持有 stateMu。该函数不执行数据库查询 / 缓存接口 / 用户回调。
+func (dm *DictManager) publishStateLocked(cfg *Config) {
+	prev := dm.state.Load()
+	epoch := uint64(1)
+	if prev != nil {
+		epoch = prev.epoch + 1
+	}
 	policy := policyOf(cfg.Cache)
+	dm.state.Store(&runtimeState{epoch: epoch, cfg: cfg, policy: policy})
 	for _, m := range dm.lookups {
 		if m != nil {
 			m.clear(policy)
 		}
 	}
+}
+
+// invalidateResultCachesLocked 只轮换缓存代次（配置不变），策略取自当前代。
+func (dm *DictManager) invalidateResultCachesLocked() {
+	policy := dm.currentPolicy()
+	for _, m := range dm.lookups {
+		if m != nil {
+			m.clear(policy)
+		}
+	}
+}
+
+// invalidateResultCaches 供 Framework.ClearCache 等外部入口使用：与 SetConfig 串行，
+// 不会用旧策略覆盖新代次。
+func (dm *DictManager) invalidateResultCaches() {
+	if !dm.ready() || dm.rt.mode != modeIsolated {
+		return
+	}
+	dm.stateMu.Lock()
+	defer dm.stateMu.Unlock()
+	dm.invalidateResultCachesLocked()
+}
+
+// registerBackend 在 stateMu 下发布后端快照：策略始终取自**当前代**，
+// 因此 SetConfig 之后重新注册后端不会退回初始策略。
+func (dm *DictManager) registerBackend(kind lookupKind, b *lookupBackend) {
+	dm.stateMu.Lock()
+	defer dm.stateMu.Unlock()
+	dm.lookups[kind].register(b, dm.currentPolicy())
+}
+
+// clearBackend 在 stateMu 下轮换单个后端的缓存代次（与 SetConfig / 注册串行）。
+func (dm *DictManager) clearBackend(kind lookupKind) {
+	dm.stateMu.Lock()
+	defer dm.stateMu.Unlock()
+	dm.lookups[kind].clear(dm.currentPolicy())
 }
 
 func errUninitialized() error {

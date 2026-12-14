@@ -3,7 +3,6 @@ package dict
 import (
 	"fmt"
 	"reflect"
-	"sync/atomic"
 )
 
 // managerMode 运行模式：构造期一次性绑定，运行期不可变、也不提供查询 API。
@@ -16,11 +15,20 @@ const (
 	modeIsolated
 )
 
-// managerRuntime 是 DictManager 的"已正确构造"标记，同时承载模式与实例配置。
+// managerRuntime 是 DictManager 的"已正确构造"标记（仅模式）。
 // 零值 DictManager 的 rt 为 nil —— 这类实例不可用（内部 map 未初始化）。
 type managerRuntime struct {
 	mode managerMode
-	cfg  atomic.Pointer[Config] // 仅 Isolated 使用；nil 表示用默认配置的副本，Legacy 读全局
+}
+
+// runtimeState 是 Isolated 的一代**不可变**运行时状态：配置快照与缓存策略一次发布。
+// 所有写路径（SetConfig / 注册后端 / 清缓存）都在 stateMu 下从当前代派生出下一代并原子发布；
+// 读路径无锁，只能看到完整的某一代。旧请求持有旧的 backend 快照（内含旧策略），
+// 因此绝不写入新代次。
+type runtimeState struct {
+	epoch  uint64
+	cfg    *Config
+	policy *cachePolicy
 }
 
 // ready 判断 Manager 是否已通过构造入口创建（零值返回 false）。
@@ -43,11 +51,11 @@ func (dm *DictManager) mode() managerMode {
 // 注意：这里返回内部读取视图，调用方不得修改；对外暴露的 GetConfig 会复制。
 func (dm *DictManager) config() *Config {
 	if dm != nil && dm.rt != nil && dm.rt.mode == modeIsolated {
-		c := dm.rt.cfg.Load()
-		if c == nil {
-			panic("dict: isolated manager config is nil (invariant violated)")
+		st := dm.state.Load()
+		if st == nil || st.cfg == nil {
+			panic("dict: isolated manager runtime state is nil (invariant violated)")
 		}
-		return c
+		return st.cfg
 	}
 	return configValue.Load()
 }
