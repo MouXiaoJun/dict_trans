@@ -439,6 +439,10 @@ func (f *Framework) Manager() *DictManager
 func (f *Framework) Preload(dictTypes ...string) error
 ```
 
+**实施进度**：P1 已新增 6 项、P2 已新增 11 项（合计 17 项），P3 计划新增 3 项
+（`NewFrameworkWithManager` / `Manager()` / `Preload`）达到 20 项。
+`apibaseline` 实测当前为 **+17 行、其余 0 差异**。
+
 **计数口径**：上面共 **20 项**（1 个类型 + 1 个构造 + 2 个哨兵错误 + 5 个注册方法 +
 2 个配置方法 + 6 个缓存方法 + 1 个 Framework 构造 + 1 个 `Manager()` + 1 个 `Preload`）。
 

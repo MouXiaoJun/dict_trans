@@ -45,36 +45,38 @@ type DictTableLoader interface {
 // ---------------------------------------------------------------------------
 
 var (
-	defaultDBTranslatorManager = newLookupManager("db")
-	defaultDictTableManager    = newLookupManager("dictTable")
-	defaultDictTableTwoManager = newLookupManager("dictTableTwo")
+	defaultDBTranslatorManager = newLookupManager("db", nil)
+	defaultDictTableManager    = newLookupManager("dictTable", nil)
+	defaultDictTableTwoManager = newLookupManager("dictTableTwo", nil)
 )
 
 // RegisterDBTranslator 注册数据库翻译器（可选实现 DBContextTranslator / DBBatchTranslator）
 func RegisterDBTranslator(translator DBTranslator) {
-	b := &lookupBackend{
-		one: func(ctx context.Context, p []string, key string) (string, error) {
-			if ct, ok := translator.(DBContextTranslator); ok {
-				return ct.QueryContext(ctx, p[0], p[1], p[2], key)
-			}
-			return translator.Query(p[0], p[1], p[2], key)
-		},
-	}
-	if bt, ok := translator.(DBBatchTranslator); ok {
-		b.many = func(ctx context.Context, p []string, keys []string) (map[string]string, error) {
-			return bt.QueryBatch(ctx, p[0], p[1], p[2], keys)
-		}
-	}
-	defaultDBTranslatorManager.register(b)
+	defaultDBTranslatorManager.register(dbBackendOf(translator), nil)
 }
 
 // EnableDBCache 启用 / 禁用数据库翻译结果缓存
 func EnableDBCache(enabled bool) { defaultDBTranslatorManager.cacheEnabled.Store(enabled) }
 
 // ClearDBCache 使本类结果缓存失效，不清空共享 CustomCache；外部旧条目按其 TTL 回收。
-func ClearDBCache() { defaultDBTranslatorManager.clear() }
+func ClearDBCache() { defaultDBTranslatorManager.clear(nil) }
 func createDBTranslator(table, keyField, valueField string) Translator {
 	return newLookupTranslator(defaultDBTranslatorManager, table, keyField, valueField)
+}
+
+// 实例绑定的构造：翻译器记录所属实例与后端类别，执行时从"本次调用的那一代快照"取后端。
+// Legacy 实例的 snapshot 为 nil，因此仍动态读取后端（历史语义）。
+func (dm *DictManager) createDBTranslator(table, keyField, valueField string) Translator {
+	return newOwnedLookupTranslator(dm, lookupDB, table, keyField, valueField)
+}
+
+// enumTranslator 返回本实例的枚举解析器（构造期已显式绑定：Legacy → 全局单例，Isolated → 本实例）。
+// 为 nil 说明不变量被破坏（零值实例），直接 panic，不回落全局。
+func (dm *DictManager) enumTranslator() *EnumTranslator {
+	if dm == nil || dm.enums == nil {
+		panic("dict: manager enum translator is nil (manager not initialized)")
+	}
+	return dm.enums
 }
 func dictTableBackend(translator interface {
 	QueryDict(dictType, dictKey string) (string, error)
@@ -100,28 +102,36 @@ func dictTableBackend(translator interface {
 
 // RegisterDictTableTranslator 注册字典表翻译器（可选实现 DictTableContextTranslator / DictTableBatchTranslator / DictTableLoader）
 func RegisterDictTableTranslator(translator DictTableTranslator) {
-	defaultDictTableManager.register(dictTableBackend(translator))
+	defaultDictTableManager.register(dictTableBackend(translator), nil)
 }
 
 // EnableDictTableCache 启用 / 禁用字典表翻译结果缓存
 func EnableDictTableCache(enabled bool) { defaultDictTableManager.cacheEnabled.Store(enabled) }
 
 // ClearDictTableCache 使本类结果缓存失效，不清空共享 CustomCache；外部旧条目按其 TTL 回收。
-func ClearDictTableCache() { defaultDictTableManager.clear() }
+func ClearDictTableCache() { defaultDictTableManager.clear(nil) }
 func createDictTableTranslator(dictType string) Translator {
 	return newLookupTranslator(defaultDictTableManager, dictType)
 }
 
 // RegisterDictTableTwoTranslator 注册双表字典翻译器（可选实现 DictTableContextTranslator / DictTableBatchTranslator / DictTableLoader）
 func RegisterDictTableTwoTranslator(translator DictTableTwoTranslator) {
-	defaultDictTableTwoManager.register(dictTableBackend(translator))
+	defaultDictTableTwoManager.register(dictTableBackend(translator), nil)
 }
 
 // EnableDictTableTwoCache 启用 / 禁用双表字典翻译结果缓存
 func EnableDictTableTwoCache(enabled bool) { defaultDictTableTwoManager.cacheEnabled.Store(enabled) }
 
 // ClearDictTableTwoCache 使本类结果缓存失效，不清空共享 CustomCache；外部旧条目按其 TTL 回收。
-func ClearDictTableTwoCache() { defaultDictTableTwoManager.clear() }
+func ClearDictTableTwoCache() { defaultDictTableTwoManager.clear(nil) }
 func createDictTableTwoTranslator(dictTypeCode string) Translator {
 	return newLookupTranslator(defaultDictTableTwoManager, dictTypeCode)
+}
+
+func (dm *DictManager) createDictTableTranslator(dictType string) Translator {
+	return newOwnedLookupTranslator(dm, lookupDictTable, dictType)
+}
+
+func (dm *DictManager) createDictTableTwoTranslator(dictTypeCode string) Translator {
+	return newOwnedLookupTranslator(dm, lookupDictTableTwo, dictTypeCode)
 }

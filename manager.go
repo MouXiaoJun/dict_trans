@@ -9,14 +9,18 @@ import (
 
 // DictManager 字典管理器
 type DictManager struct {
-	reg             atomic.Pointer[registry]       // 字典 / 翻译器注册表（写时复制，读路径无锁）
-	regWrite        sync.Mutex                     // 串行化注册表写者
-	unwrappers      atomic.Pointer[[]UnWrapper]    // 包装类型解包器（写时复制，读路径无锁）
-	configCache     map[reflect.Type]*structConfig // 配置缓存
-	configMutex     sync.RWMutex                   // 配置缓存互斥锁
-	maskConfigCache map[reflect.Type]*maskConfig   // 脱敏配置缓存（独立于翻译配置）
-	maskConfigMutex sync.RWMutex                   // 脱敏配置缓存互斥锁
-	rt              *managerRuntime                // 运行模式与实例配置；nil 表示零值实例（不可用）
+	reg             atomic.Pointer[registry]        // 字典 / 翻译器注册表（写时复制，读路径无锁）
+	regWrite        sync.Mutex                      // 串行化注册表写者
+	unwrappers      atomic.Pointer[[]UnWrapper]     // 包装类型解包器（写时复制，读路径无锁）
+	configCache     map[reflect.Type]*structConfig  // 配置缓存
+	configMutex     sync.RWMutex                    // 配置缓存互斥锁
+	maskConfigCache map[reflect.Type]*maskConfig    // 脱敏配置缓存（独立于翻译配置）
+	maskConfigMutex sync.RWMutex                    // 脱敏配置缓存互斥锁
+	rt              *managerRuntime                 // 运行模式与实例配置；nil 表示零值实例（不可用）
+	state           atomic.Pointer[runtimeState]    // Isolated 当前代（配置 + 缓存策略）；Legacy 为 nil
+	stateMu         sync.Mutex                      // 串行化所有状态发布（SetConfig / 注册 / 清缓存）
+	enums           *EnumTranslator                 // 枚举解析：Legacy → 全局单例，Isolated → 本实例
+	lookups         [lookupKindCount]*lookupManager // db / dictTable / dictTableTwo：同上
 }
 
 // registry 字典与自定义翻译器注册表。读多写少（注册在启动期、翻译在热路径），
@@ -72,11 +76,16 @@ func (dm *DictManager) updateReg(fn func(*registry)) {
 // 适合需要隔离的场景（多租户、测试）。包级函数使用内部的默认管理器。
 // 注意：DB / 字典表翻译的结果缓存仍是进程级的（围绕用户注册的后端），不随管理器隔离。
 func NewDictManager() *DictManager {
-	return &DictManager{
+	dm := &DictManager{
 		configCache:     make(map[reflect.Type]*structConfig),
 		maskConfigCache: make(map[reflect.Type]*maskConfig),
 		rt:              &managerRuntime{mode: modeLegacy},
+		enums:           defaultEnumTranslator,
 	}
+	dm.lookups[lookupDB] = defaultDBTranslatorManager
+	dm.lookups[lookupDictTable] = defaultDictTableManager
+	dm.lookups[lookupDictTableTwo] = defaultDictTableTwoManager
+	return dm
 }
 
 // walk 一次翻译遍历的私有状态（不放在 DictManager 上）：
@@ -90,6 +99,7 @@ type walk struct {
 	collect    map[*lookupTranslator][]string
 	prefetched map[lookupResultKey]string // 预取结束后只读，可供并行回填共享
 	skipCache  bool                       // TranslateWithOptions(SkipCache)：本次调用绕过结果缓存
+	state      *runtimeState              // Isolated：本次调用固定的那一代（后端 + 缓存策略）
 	mu         *sync.Mutex                // 并行批量时多个 worker 共享一份 walk，用它保护 visited 集；顺序翻译为 nil
 	small      [4]visitKey                // 前几个指针目标放栈上，常见 DTO 不碰堆
 	n          int

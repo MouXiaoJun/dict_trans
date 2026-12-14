@@ -28,7 +28,14 @@ func NewIsolatedManager(options ManagerOptions) (*DictManager, error) {
 	}
 	dm := NewDictManager()
 	dm.rt = &managerRuntime{mode: modeIsolated}
-	dm.rt.cfg.Store(cloneConfig(options.Config))
+	initialCfg := cloneConfig(options.Config)
+	dm.state.Store(&runtimeState{epoch: 1, cfg: initialCfg, policy: policyOf(initialCfg.Cache)})
+
+	// 枚举与三类后端全部新建：Isolated 不存在指向全局的引用。
+	dm.enums = &EnumTranslator{}
+	for i := range dm.lookups {
+		dm.lookups[i] = newLookupManager([lookupKindCount]string{"db", "dictTable", "dictTableTwo"}[i], nil)
+	}
 	return dm, nil
 }
 
@@ -46,7 +53,12 @@ func (dm *DictManager) SetConfig(config *Config) error {
 		return fmt.Errorf("%w: manager is not initialized (use NewDictManager or NewIsolatedManager)", ErrInvalidConfig)
 	}
 	if dm.rt.mode == modeIsolated {
-		dm.rt.cfg.Store(cloneConfig(config))
+		// 一代一个不可变快照：配置与本代缓存策略一起发布，随后用**同一代**策略
+		// 轮换三类后端缓存。所有发布都在 stateMu 下串行，读者无锁只看到整代状态；
+		// 临界区内不执行数据库查询 / 缓存接口 / 用户回调。
+		dm.stateMu.Lock()
+		defer dm.stateMu.Unlock()
+		dm.publishStateLocked(cloneConfig(config), dm.rebuildCachesLocked)
 		return nil
 	}
 	// Legacy：与包级 SetConfig 等价（但先校验+复制）。包级 SetConfig 保持历史契约不变。

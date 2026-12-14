@@ -147,3 +147,44 @@ func BenchmarkConfigCache(b *testing.B) {
 		user.SexName = ""
 	}
 }
+
+// Isolated 路径基准：与 Legacy 做双路径对照（同机、同标签翻译器，只是状态绑定不同）。
+func newIsolatedForBench() *DictManager {
+	m, err := NewIsolatedManager(ManagerOptions{})
+	if err != nil {
+		panic(err)
+	}
+	m.RegisterDict("status", map[string]string{"1": "启用", "0": "禁用", "2": "待审核", "3": "已拒绝"})
+	m.RegisterDict("sex", map[string]string{"1": "男", "2": "女", "0": "未知"})
+	m.RegisterDict("type", map[string]string{"1": "类型A", "2": "类型B", "3": "类型C"})
+	_ = m.RegisterEnum("priority", map[string]string{"high": "高优先级", "medium": "中优先级", "low": "低优先级"})
+	return m
+}
+
+func BenchmarkIsolatedTranslateSingle(b *testing.B) {
+	m := newIsolatedForBench()
+	user := &TestUser{ID: 1, Status: "1", Sex: "1", Type: "1", Priority: "high"}
+	b.ResetTimer()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		_ = m.Translate(user)
+		user.StatusName, user.SexName, user.TypeName, user.PriorityName = "", "", "", ""
+	}
+}
+
+func BenchmarkIsolatedTranslateBatch(b *testing.B) {
+	m := newIsolatedForBench()
+	items := make([]TestUser, 1000)
+	for i := 0; i < 1000; i++ {
+		items[i] = TestUser{ID: i, Status: "1", Sex: "1", Type: "1"}
+	}
+	b.ResetTimer()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		// 与 BenchmarkTranslateBatch 使用同一入口，保证双路径可比
+		_ = m.BatchTranslate(&items, false)
+		for j := range items {
+			items[j].StatusName, items[j].SexName, items[j].TypeName = "", "", ""
+		}
+	}
+}

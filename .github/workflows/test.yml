@@ -4,7 +4,8 @@ on:
   push:
     branches: [ main, master ]
   pull_request:
-    branches: [ main, master ]
+    # 不限制 base 分支：堆叠 PR（P2/P3 以阶段分支为 base）也需要跑 CI
+    branches: [ '**' ]
 
 jobs:
   test:

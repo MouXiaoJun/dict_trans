@@ -20,7 +20,8 @@ func (dm *DictManager) prefetchSlice(sliceValue reflect.Value, o *translateOpts)
 		return nil
 	}
 
-	w := &walk{ctx: o.ctx, collect: make(map[*lookupTranslator][]string)}
+	// 收集阶段也固定本次调用的那一代（与随后的回填阶段同代）
+	w := &walk{ctx: o.ctx, collect: make(map[*lookupTranslator][]string), state: o.snap}
 	for i := 0; i < n; i++ {
 		elem, ok := sliceElemStruct(sliceValue.Index(i))
 		if !ok {
@@ -36,7 +37,9 @@ func (dm *DictManager) prefetchSlice(sliceValue reflect.Value, o *translateOpts)
 	}
 	o.prefetched = make(map[lookupResultKey]string)
 	for lt, keys := range w.collect {
-		if err := lt.mgr.prefetch(ctx, lt.group, lt.parts, keys, o.prefetched, o.skipCache); err != nil {
+		st := w.state
+		be := lt.backend(st)
+		if err := lt.mgr.prefetchWith(ctx, be, lt.group, lt.parts, keys, o.prefetched, o.skipCache); err != nil {
 			return err
 		}
 	}

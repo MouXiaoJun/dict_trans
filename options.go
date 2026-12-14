@@ -13,6 +13,7 @@ type translateOpts struct {
 	noPrefetch bool
 	workers    int // 并行 worker 上限；0 表示用 Config.Performance.MaxConcurrency / GOMAXPROCS
 	skipCache  bool
+	snap       *runtimeState // Isolated：本次调用固定的一代（预取与回填同代）
 	prefetched map[lookupResultKey]string
 }
 
