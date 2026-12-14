@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased] — v1.4.0（发布候选）
+## [1.4.0] - 2026-12-13
 
 ### Added
 
@@ -88,6 +88,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Plugins` / `PreloadDicts` 的消费仍在 `Framework.Init`（P3）。
 
 ## [1.3.4] - 2026-12-13
+
+> 注：`v1.3.4` tag 指向 `66e80bc`，该提交内的本标题仍为 `Unreleased`（发布后才补日期）。
+> 已发布版本**不改写 tag / 不移动 tag**——Go module proxy 与 checksum 数据库按 tag 内容与提交哈希
+> 校验，移动 tag 会破坏 `go get` 校验、影响已拉取的项目。此处与 Release 页面均已加注说明。
 
 ### Fixed
 

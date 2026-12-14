@@ -1,6 +1,6 @@
 # v1.4.0 P5 发布候选验收报告
 
-> 文档头：`status: draft for review` · `owner: maintainer` · `last_verified: 2026-12-13`
+> 文档头：`status: accepted`（v1.4.0 已于 2026-12-13 发布；性能门禁按 Owner 决定暂不重跑） · `owner: maintainer` · `last_verified: 2026-12-13`
 > 前置：P4 验收报告（`docs/p4-acceptance-report.md`）—— 9 项门禁通过（含 MySQL 与 5 分钟 soak 的 CI 实跑）。
 
 ## 1. 本轮交付
@@ -94,4 +94,7 @@ benchstat /tmp/bench-legacy.txt /tmp/bench-isolated.txt
 
 功能、隔离、兼容、真实数据库、长时并发、跨平台均已验证通过；
 **唯一未验证项是三方性能门禁**，原因是测量环境负载过高、结论不稳定。
-建议：在安静环境按 §5 重跑并附原始输出后，再走 Tag / Release（仍需 Owner 明确批准）。
+建议：在安静环境按 §5 重跑并附原始输出。
+
+**Owner 决定（2026-12-13）**：性能重跑**暂不执行**，v1.4.0 按现有证据发布；
+该项保持"未验证"记录，作为后续版本继续跟踪的前置事项，不影响已发布内容。

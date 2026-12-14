@@ -1,6 +1,6 @@
 # v1.4.0 Release Notes（发布候选草稿）
 
-> 状态：候选（待 Owner 批准发布）· 若与 `CHANGELOG.md` 冲突，以 CHANGELOG 为准
+> 状态：**已发布**（v1.4.0，2026-12-13）· 若与 `CHANGELOG.md` 冲突，以 CHANGELOG 为准
 
 ## 主题：运行时实例隔离（Legacy / Isolated 两种显式模式）
 
