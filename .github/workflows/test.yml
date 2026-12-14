@@ -35,6 +35,9 @@ jobs:
 
     - name: Build examples (separate module)
       run: cd examples && go build ./...
+
+    - name: Vet integration module (no DB, tag gate)
+      run: cd tests/integration && go vet -tags integration ./...
     
     - name: Run tests (excluding examples)
       run: |
