@@ -1,8 +1,10 @@
 package dict
 
 import (
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // 回归：并行批量时，一个对象既是某元素的嵌套指针子节点、又是另一个顶层元素，
@@ -86,21 +88,8 @@ func TestParallelMatchesSequentialWithSharedNodes(t *testing.T) {
 func TestParallelHonorsMaxConcurrency(t *testing.T) {
 	RegisterDict("alias_status", map[string]string{"1": "启用"})
 
-	var inFlight, peak int64
-	RegisterTranslator("alias_counter", TranslatorFunc(func(any, string, string) (string, error) {
-		cur := atomic.AddInt64(&inFlight, 1)
-		for {
-			old := atomic.LoadInt64(&peak)
-			if cur <= old || atomic.CompareAndSwapInt64(&peak, old, cur) {
-				break
-			}
-		}
-		for i := 0; i < 20000; i++ { // 拉长窗口，让并发可见
-			_ = i
-		}
-		atomic.AddInt64(&inFlight, -1)
-		return "ok", nil
-	}))
+	probe := newConcurrencyProbe(2, probeTimeout) // 2 个并发会合即放行，确定性观测
+	RegisterTranslator("alias_counter", probe.Translator())
 	type slow struct {
 		Code     string `translate:"alias_counter" dictField:"CodeName"`
 		CodeName string
@@ -110,7 +99,7 @@ func TestParallelHonorsMaxConcurrency(t *testing.T) {
 	cfg := *old
 	cfg.Performance.MaxConcurrency = 2
 	SetConfig(&cfg)
-	t.Cleanup(func() { SetConfig(old); atomic.StoreInt64(&peak, 0) })
+	t.Cleanup(func() { SetConfig(old) })
 
 	items := make([]slow, 4096)
 	for i := range items {
@@ -119,31 +108,18 @@ func TestParallelHonorsMaxConcurrency(t *testing.T) {
 	if err := BatchTranslate(&items, true); err != nil {
 		t.Fatal(err)
 	}
-	if got := atomic.LoadInt64(&peak); got > 2 {
+	if got := probe.Peak(); got > 2 {
 		t.Fatalf("MaxConcurrency=2 时并发峰值 = %d, want <= 2", got)
 	}
-	if got := atomic.LoadInt64(&peak); got < 2 {
+	if got := probe.Peak(); got < 2 {
 		t.Fatalf("并行没有生效：峰值 = %d", got)
 	}
 }
 
 // BatchOptions.Concurrency 必须控制本次并行批量的 worker 数
 func TestBatchOptionsConcurrency(t *testing.T) {
-	var inFlight, peak int64
-	RegisterTranslator("alias_counter2", TranslatorFunc(func(any, string, string) (string, error) {
-		cur := atomic.AddInt64(&inFlight, 1)
-		for {
-			old := atomic.LoadInt64(&peak)
-			if cur <= old || atomic.CompareAndSwapInt64(&peak, old, cur) {
-				break
-			}
-		}
-		for i := 0; i < 20000; i++ {
-			_ = i
-		}
-		atomic.AddInt64(&inFlight, -1)
-		return "ok", nil
-	}))
+	probe1 := newConcurrencyProbe(1, probeTimeout) // Concurrency=1：不得并发
+	RegisterTranslator("alias_counter2", probe1.Translator())
 	type slow struct {
 		Code     string `translate:"alias_counter2" dictField:"CodeName"`
 		CodeName string
@@ -152,60 +128,115 @@ func TestBatchOptionsConcurrency(t *testing.T) {
 	for i := range items {
 		items[i].Code = "x"
 	}
-	t.Cleanup(func() { atomic.StoreInt64(&peak, 0) })
-
 	// Concurrency=1：不允许并发
 	if err := TranslateBatch(&items, &BatchOptions{Parallel: true, BatchQuery: false, Concurrency: 1}); err != nil {
 		t.Fatal(err)
 	}
-	if got := atomic.LoadInt64(&peak); got != 1 {
+	if got := probe1.Peak(); got != 1 {
 		t.Fatalf("Concurrency=1 时并发峰值 = %d, want 1", got)
 	}
 	if items[0].CodeName != "ok" {
 		t.Fatalf("翻译未生效: %q", items[0].CodeName)
 	}
 
-	// Concurrency=3：应出现并发
-	atomic.StoreInt64(&peak, 0)
-	if err := TranslateBatch(&items, &BatchOptions{Parallel: true, BatchQuery: false, Concurrency: 3}); err != nil {
+	// Concurrency=3：应出现并发（3 个会合即放行）
+	probe3 := newConcurrencyProbe(3, probeTimeout)
+	RegisterTranslator("alias_counter3", probe3.Translator())
+	type slow3 struct {
+		Code     string `translate:"alias_counter3" dictField:"CodeName"`
+		CodeName string
+	}
+	items3 := make([]slow3, 4096)
+	for i := range items3 {
+		items3[i].Code = "x"
+	}
+	if err := TranslateBatch(&items3, &BatchOptions{Parallel: true, BatchQuery: false, Concurrency: 3}); err != nil {
 		t.Fatal(err)
 	}
-	if got := atomic.LoadInt64(&peak); got < 2 || got > 3 {
+	if got := probe3.Peak(); got < 2 || got > 3 {
 		t.Fatalf("Concurrency=3 时并发峰值 = %d, want 2..3", got)
 	}
 }
 
 // TranslateOptions.Parallel 必须真的走并行路径
 func TestTranslateOptionsParallelIsWired(t *testing.T) {
-	var peak, inFlight int64
-	RegisterTranslator("alias_counter3", TranslatorFunc(func(any, string, string) (string, error) {
-		cur := atomic.AddInt64(&inFlight, 1)
-		for {
-			old := atomic.LoadInt64(&peak)
-			if cur <= old || atomic.CompareAndSwapInt64(&peak, old, cur) {
-				break
-			}
-		}
-		for i := 0; i < 20000; i++ {
-			_ = i
-		}
-		atomic.AddInt64(&inFlight, -1)
-		return "ok", nil
-	}))
+	probe := newConcurrencyProbe(2, probeTimeout)
+	RegisterTranslator("alias_counter4", probe.Translator())
 	type slow struct {
-		Code     string `translate:"alias_counter3" dictField:"CodeName"`
+		Code     string `translate:"alias_counter4" dictField:"CodeName"`
 		CodeName string
 	}
 	items := make([]slow, 1024)
 	for i := range items {
 		items[i].Code = "x"
 	}
-	t.Cleanup(func() { atomic.StoreInt64(&peak, 0) })
 
 	if err := TranslateWithOptions(&items, &TranslateOptions{Parallel: true, SkipCache: true}); err != nil {
 		t.Fatal(err)
 	}
-	if got := atomic.LoadInt64(&peak); got < 2 {
+	if got := probe.Peak(); got < 2 {
 		t.Fatalf("TranslateOptions.Parallel 未生效：并发峰值 = %d", got)
 	}
 }
+
+// rendezvous 让前 want 个并发调用在栅栏处会合，用于**确定性**地观测并发度。
+// 旧写法用忙等"拉长窗口"，在核数少或调度慢的 CI 机器上会偶发观测不到并发（flake）。
+// 本写法：凑够 want 个立刻放行；凑不够就在 timeout 后自行放行（此时并发度就是真实的）。
+type rendezvous struct {
+	want    int64
+	timeout time.Duration
+	arrived int64
+	once    sync.Once
+	gate    chan struct{}
+}
+
+func newRendezvous(want int, timeout time.Duration) *rendezvous {
+	return &rendezvous{want: int64(want), timeout: timeout, gate: make(chan struct{})}
+}
+
+// enter 标记一次进入；返回后调用方会阻塞到"凑够 want"或超时。
+func (r *rendezvous) enter() {
+	if atomic.AddInt64(&r.arrived, 1) >= r.want {
+		r.once.Do(func() { close(r.gate) })
+	}
+	select {
+	case <-r.gate:
+	case <-time.After(r.timeout):
+	}
+}
+
+// concurrencyProbe 观测并发峰值
+type concurrencyProbe struct {
+	want int64
+	r    *rendezvous
+	inF  int64
+	peak int64
+}
+
+func newConcurrencyProbe(want int, timeout time.Duration) *concurrencyProbe {
+	return &concurrencyProbe{want: int64(want), r: newRendezvous(want, timeout)}
+}
+
+// Translator 返回一个在栅栏处会合的翻译器；want=0 表示不设栅栏
+func (p *concurrencyProbe) Translator() Translator {
+	return TranslatorFunc(func(any, string, string) (string, error) {
+		cur := atomic.AddInt64(&p.inF, 1)
+		for {
+			old := atomic.LoadInt64(&p.peak)
+			if cur <= old || atomic.CompareAndSwapInt64(&p.peak, old, cur) {
+				break
+			}
+		}
+		if p.r != nil {
+			p.r.enter()
+		}
+		atomic.AddInt64(&p.inF, -1)
+		return "ok", nil
+	})
+}
+
+// Peak 读取并发峰值
+func (p *concurrencyProbe) Peak() int64 { return atomic.LoadInt64(&p.peak) }
+
+// GoVersion 相关：CI 机器核数可能只有 2，栅栏超时要短
+const probeTimeout = 2 * time.Second
