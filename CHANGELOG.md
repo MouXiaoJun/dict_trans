@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.3] - 2026-12-13
+
+### Changed
+
+- 工程结构治理（**无公开 API、无行为变更**）：`dict.go`/`backend.go`/`optimizer.go`/`config.go`/`mask.go`
+  按职责拆成 19 个文件 + `doc.go`（切分由脚本按顶层声明块搬运，并做了「旧块集合 == 新块集合」的
+  逐字节校验：155 个源码块、171 个测试块，缺失 0、多出 0）。
+- 测试命名治理：`dict_fix_test.go`→`translate_regression_test.go`、`backend_safety_test.go`→
+  `cache_safety_test.go`、`leak_test.go`→`goroutine_leak_test.go`、`stress_test.go`→
+  `testing_helpers_test.go` + `bench_test.go` + `concurrency_test.go` + `scale_test.go`。
+- 文档归位：`FRAMEWORK.md`→`docs/framework.md`、`PERFORMANCE_ANALYSIS.md`→`docs/performance.md`；
+  新增 `docs/architecture.md`、`docs/compatibility.md`、`docs/roadmap.md`、
+  `docs/adr/0001-stay-single-package.md`。
+
+### Notes
+
+- 保持单 Package 的决策与依据见 ADR 0001（缺少明确依赖边界、收益不足；
+  不是“跨包必然损失内联/逃逸分析”——Go 1.20 起支持跨包内联）。
+
 ## [1.3.2] - 2026-12-13
 
 ### Fixed

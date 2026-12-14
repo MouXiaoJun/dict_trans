@@ -192,7 +192,18 @@ So multiple tenants inside one process share enums and database backends — reg
 
 `Framework` bundles an isolated `DictManager`, preload, strategy dispatch and metrics (`NewFramework`, `GetFramework`). Register dictionaries on that instance. `GetFramework` is created at package initialization; `SetConfig` does not rebuild it.
 
-Concurrency controls are now wired: `Config.Performance.MaxConcurrency` caps the worker pool (0 = `GOMAXPROCS`), `BatchOptions.Concurrency` overrides it for one call, each worker gets at least 256 elements, and `TranslateWithOptions` honours `Parallel` and `SkipCache` (`SkipCache` bypasses the result cache for that call only). `ParallelThreshold` applies to `TranslateBatch`, while `WithParallel`/`BatchTranslate` keep the documented 10-element threshold. Still inert and documented as such: `Performance.DBPoolSize` (deprecated — set `SetMaxOpenConns` on your own `*sql.DB`), `TranslateOptions.BatchMode`, and `Framework.Translate` fields other than `Strategy`. Plugins are initialized by `Framework.Init`, but `Plugin.Execute` and registered translator factories are not invoked automatically. Middleware runs only through `TranslateWithOptions` (including the default Framework path), not plain `Translate`; it is call-level, not a populated field-by-field event stream. These compatibility hooks are not new feature commitments. See [FRAMEWORK.md](FRAMEWORK.md).
+Concurrency controls are now wired: `Config.Performance.MaxConcurrency` caps the worker pool (0 = `GOMAXPROCS`), `BatchOptions.Concurrency` overrides it for one call, each worker gets at least 256 elements, and `TranslateWithOptions` honours `Parallel` and `SkipCache` (`SkipCache` bypasses the result cache for that call only). `ParallelThreshold` applies to `TranslateBatch`, while `WithParallel`/`BatchTranslate` keep the documented 10-element threshold. Still inert and documented as such: `Performance.DBPoolSize` (deprecated — set `SetMaxOpenConns` on your own `*sql.DB`), `TranslateOptions.BatchMode`, and `Framework.Translate` fields other than `Strategy`. Plugins are initialized by `Framework.Init`, but `Plugin.Execute` and registered translator factories are not invoked automatically. Middleware runs only through `TranslateWithOptions` (including the default Framework path), not plain `Translate`; it is call-level, not a populated field-by-field event stream. These compatibility hooks are not new feature commitments. See [docs/framework.md](docs/framework.md).
+
+## Documentation
+
+| 文档 | 内容 |
+| --- | --- |
+| [docs/architecture.md](docs/architecture.md) | 文件职责、依赖方向、初始化顺序、并发模型、新增代码放哪里 |
+| [docs/framework.md](docs/framework.md) | Framework 模式（预加载、策略、中间件、监控）与执行边界 |
+| [docs/performance.md](docs/performance.md) | 性能测量方法、实测快照与结论 |
+| [docs/compatibility.md](docs/compatibility.md) | 兼容承诺、版本策略、发布验收清单、已记录的行为变更 |
+| [docs/roadmap.md](docs/roadmap.md) | 非承诺的路线图与待评估事项 |
+| [docs/adr/](docs/adr/) | 架构决策记录（ADR） |
 
 ## License
 

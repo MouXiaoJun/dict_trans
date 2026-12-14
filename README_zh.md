@@ -557,7 +557,7 @@ go get github.com/MouXiaoJun/dict_trans
 
 ## 文档
 
-详细文档请参考 [文档目录](./doc)
+详细文档请参考 [文档索引](#文档索引)
 
 ## 框架模式（高级功能）
 
@@ -597,7 +597,7 @@ if err := framework.Translate(&user); err != nil { panic(err) }
 
 ### 详细文档
 
-查看 [FRAMEWORK.md](./FRAMEWORK.md) 了解完整的框架功能和使用方法。
+查看 [docs/framework.md](docs/framework.md) 了解完整的框架功能和使用方法。
 
 ### 框架示例
 
@@ -605,6 +605,17 @@ if err := framework.Translate(&user); err != nil { panic(err) }
 cd examples/framework
 go run main.go
 ```
+
+## 文档索引
+
+| 文档 | 内容 |
+| --- | --- |
+| [docs/architecture.md](docs/architecture.md) | 文件职责、依赖方向、初始化顺序、并发模型、新增代码放哪里 |
+| [docs/framework.md](docs/framework.md) | Framework 模式（预加载、策略、中间件、监控）与执行边界 |
+| [docs/performance.md](docs/performance.md) | 性能测量方法、实测快照与结论 |
+| [docs/compatibility.md](docs/compatibility.md) | 兼容承诺、版本策略、发布验收清单、已记录的行为变更 |
+| [docs/roadmap.md](docs/roadmap.md) | 非承诺的路线图与待评估事项 |
+| [docs/adr/](docs/adr/) | 架构决策记录（ADR） |
 
 ## License
 
