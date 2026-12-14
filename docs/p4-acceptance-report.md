@@ -33,10 +33,11 @@
 | 基础实例隔离 | **通过** | 隔离矩阵 14 项 |
 | Legacy 兼容 | **通过** | 12 条特征化 + 插件/预加载历史语义已恢复 |
 | 三方性能 | **通过（有前提）** | 见 §7：按固定规则（分组、≥12 样本、3 轮交替）复测；组合跑的数字不作为门禁依据 |
-| MySQL | **CI 执行** | 新增 `mysql-integration` job（本轮本地无 MySQL，以 CI 结果为准） |
+| MySQL | **通过（CI 实跑）** | `mysql-integration` job（mysql:8.4 service，`-race`）：3 个用例全部 PASS，见 §11 |
 | 长时并发 | **通过** | 5 分钟 soak（`-race`）：**106,107,425** 次迭代，0 错误 |
 | Race / Fuzz | **通过** | `-race ./...` 全绿；`FuzzMask` / `FuzzParseDBTag` 各 20s |
 | 跨平台 | **通过** | Linux/macOS/Windows CI |
+| 正式发布条件 | **满足 P5 前置** | 上述 9 项全通过；P5 做迁移指南/示例/Release Notes 与发布候选验收 |
 
 ## 0. 结论摘要
 
@@ -182,7 +183,7 @@ go run ./tools/apibaseline -dir . | diff -u tools/apibaseline/baseline-v1.3.3.tx
 
 | 项 | 状态 | 说明 |
 | --- | --- | --- |
-| MySQL 真实数据库 | **转由 CI 执行（本地未跑）** | 独立 module + `//go:build integration`；CI 新增 `mysql-integration` job（mysql:8.4 service），`DICT_TRANS_MYSQL_REQUIRE=1` 时缺 DSN 直接失败 |
+| MySQL 真实数据库 | **已通过（CI）** | 见 §11：mysql:8.4 service container 实跑，3 个用例 PASS |
 | 分钟级 soak / 压力 | **已完成（5 分钟）** | `DICT_TRANS_SOAK=5m go test -race`：**106,107,425** 次迭代、0 错误、PASS |
 | 生产规模缓存生命周期 | **未验证** | TTL=0 时旧代次外部缓存条目依赖 TTL 回收（契约 §5.1 已记录，本轮不引入后台清理） |
 | Windows/macOS 真实负载 | **仅 CI** | CI 跑 `go test`（含 -race 于 ubuntu），macOS/Windows 不含 -race |
@@ -234,3 +235,33 @@ P4LegacyPrefetch    157.9µ ±  7%   154.5µ ± 9%       ~  (p=0.341 n=24)
 # 修复前（缺陷存在时，供对照）
 P4LegacyPrefetch    156.5µ ± 37%   223.6µ ± 18%  +42.86% (p=0.000 n=20)
 ```
+
+## 11. MySQL 真实验收（CI 实跑，rev2）
+
+CI job `mysql-integration`（`.github/workflows/test.yml`）使用 `mysql:8.4` service container，
+DSN 指向容器内 `dict_test` 库，`DICT_TRANS_MYSQL_REQUIRE=1` 保证缺 DSN 时直接失败而不是 skip，
+并开启 `-race`。
+
+```
+--- PASS: TestMySQLSingleTableDict (0.03s)
+--- PASS: TestMySQLTwoTableDict   (0.02s)
+--- PASS: TestMySQLDBTranslator   (0.02s)
+ok  github.com/MouXiaoJun/dict_trans/tests/integration  1.087s
+```
+
+覆盖：单表字典（含 `status` 过滤）、双表字典（类型表停用 + **数据表确有数据行**）、
+`db` 标签的单点 / `Context` / 批量三条路径、批量翻译与预加载。
+测试用 `DROP TABLE IF EXISTS` + 重建，重复执行安全；驱动只存在于 `tests/integration`
+独立 module，主 Module 保持零第三方依赖。
+
+## 12. 长时间并发（CI 实跑）
+
+CI job `soak`：`DICT_TRANS_SOAK=5m go test -race -timeout 15m -run TestSoak`。
+
+```
+soak 完成：duration=5m0s iterations=78670462 errors=0
+--- PASS: TestSoak (300.00s)
+```
+
+本地另有一次 5 分钟运行：`iterations=106107425 errors=0`。并发覆盖：翻译、`SetConfig`、
+后端重复注册、缓存失效、包级注册同时进行，`-race` 无报告。
