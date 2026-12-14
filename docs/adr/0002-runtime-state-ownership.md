@@ -1,9 +1,9 @@
 # ADR 0002：运行时隔离契约 —— Legacy / Isolated 两种显式模式
 
-- 状态：**提议（proposed，rev3）—— 待 Owner 批准后再实施**
-- 日期：2026-12-13（rev1）/ 2026-12-13（rev2：Legacy/Isolated 显式模式）/ 2026-12-13（rev3：按二轮复审修正缓存作用域与 API 草案）
-- 相关：[架构可行性评估 rev2](../architecture-assessment-v1.4.md)、[ADR 0001](0001-stay-single-package.md)、[roadmap](../roadmap.md)
-- 决策者：maintainer（待批）
+- 状态：**已接受（Accepted，rev5）—— 契约（[api-contract-v1.4.md](../api-contract-v1.4.md) rev3）已定稿，进入 P1–P5 实施**
+- 日期：2026-12-13（rev1）/ rev2（Legacy/Isolated 显式模式）/ rev3（缓存作用域与 API 草案）/ rev4（四项决策定稿）/ **rev5（Accepted：三轮复审通过，契约 rev3 定稿）**
+- 相关：[架构可行性评估 rev3](../architecture-assessment-v1.4.md)、[ADR 0001](0001-stay-single-package.md)、[roadmap](../roadmap.md)
+- 决策者：maintainer（Owner 已批，三轮复审通过）
 
 ## 背景
 
@@ -90,12 +90,14 @@ func (m *DictManager) ClearDictTableCache()
 func (m *DictManager) ClearDictTableTwoCache()
 
 // Framework：只收 Manager，不再接受第二份 Config（避免重新引入双配置源）
-func NewFrameworkWithManager(manager *DictManager) *Framework
+func NewFrameworkWithManager(manager *DictManager) (*Framework, error) // nil/无效 manager 返回错误，禁止回落 Legacy
 func (f *Framework) Manager() *DictManager
+func (f *Framework) Preload(dictTypes ...string) error
 ```
 
-具体错误返回、nil 输入、以及**在 Legacy 实例上调用实例级方法**的行为，在 v1.4.0 的 API 契约
-专项文档中固定；本 ADR 只确认形态与边界。
+完整签名、错误与 nil 语义、校验规则、作用域表见 [API 契约 rev2](../api-contract-v1.4.md)。
+其中两处按二轮决策修正：**解包器本来就是实例级状态**（Legacy 的 `RegisterUnWrapper` 作用于本实例），
+实例级 `Register*` / `SetConfig` 一律返回 `error` 并拒绝 nil / typed nil / 非法输入。
 
 ## 依据
 
@@ -129,6 +131,13 @@ func (f *Framework) Manager() *DictManager
 - `Framework` 对象同时存在两个构造入口，文档与示例需要明确分工。
 - 缓存命名空间 + 实例级失效需要新的测试维度（共享 `CustomCache` 的隔离性）。
 - 维护成本上升：每个实例化能力都要有 Legacy/Isolated 双向测试。
+
+## 验收状态
+
+- 三轮评审意见已全部落入契约 rev3：作用域按真实所有权、错误契约（两个哨兵 + `%w`）、
+  nil / typed nil / 零值 manager 拒绝、可变 map 复制、缓存代次语义、预加载快照 vs 预热。
+- 本 ADR 转为 Accepted；实现按 P1–P5 推进，**每阶段独立 PR、独立验收**，
+  不发布部分隔离的中间版本。
 
 ## 实施前置条件
 
