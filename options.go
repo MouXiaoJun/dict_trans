@@ -93,7 +93,7 @@ func (dm *DictManager) TranslateBatch(items any, options *BatchOptions) error {
 
 	// BatchQuery=false 关闭 DB 预取；Parallel 且长度达到 ParallelThreshold 时并行
 	o := &translateOpts{noPrefetch: !options.BatchQuery, workers: options.Concurrency}
-	if options.Parallel && rv.Len() >= GetConfig().Performance.ParallelThreshold {
+	if options.Parallel && rv.Len() >= dm.config().Performance.ParallelThreshold {
 		o.parallel = true
 	}
 	return dm.translateSliceOpts(rv, o)
@@ -118,7 +118,7 @@ func (dm *DictManager) TranslateWithOptions(v any, options *TranslateOptions) er
 	}
 
 	// BeforeTranslate 中间件（配置是不可变快照，遍历期间不会被注册改写）
-	config := GetConfig()
+	config := dm.config()
 	for _, middleware := range config.Extensions.Middlewares {
 		if err := middleware.BeforeTranslate(ctx); err != nil {
 			return err
