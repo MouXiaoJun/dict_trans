@@ -111,8 +111,9 @@ func TestMaskWithTranslate(t *testing.T) {
 	if u.Phone != "138****8000" {
 		t.Fatalf("mask phone wrong: %+v", u)
 	}
-	// mask:"name" 作用于 Sex（"1" 是单字符，maskName 不掩，保持原值）
-	if u.Sex != "1" {
+	// mask:"name" 作用于 Sex："1" 是单字符，正常姓名格式保留首字符、其余掩掉，
+	// 单字符不能再原样返回（旧版本会泄露原值）
+	if u.Sex != "*" {
 		t.Fatalf("mask on sex field wrong: %q", u.Sex)
 	}
 }
@@ -162,13 +163,19 @@ func TestMaskCustomFormat(t *testing.T) {
 	}
 }
 
-func TestMaskNonStringSkipped(t *testing.T) {
+// 带 mask 格式的非字符串字段不能静默跳过：那等于把敏感值原样留下。
+// 现在报错并保持字段不变，调用方必须处理。
+func TestMaskNonStringFieldIsError(t *testing.T) {
 	type Req struct {
-		Age int `mask:"phone"` // 非 string：不脱敏不报错
+		Age int `mask:"phone"`
 	}
 	r := Req{Age: 30}
-	if err := Mask(&r); err != nil {
-		t.Fatalf("non-string should be skipped: %v", err)
+	err := Mask(&r)
+	if err == nil {
+		t.Fatal("mask on non-string field should return an error")
+	}
+	if !strings.Contains(err.Error(), "Age") || !strings.Contains(err.Error(), "int") {
+		t.Fatalf("error should name the field and type: %v", err)
 	}
 	if r.Age != 30 {
 		t.Fatalf("non-string mutated: %+v", r)

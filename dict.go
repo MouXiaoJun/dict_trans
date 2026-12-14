@@ -28,6 +28,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -108,6 +109,7 @@ type walk struct {
 	ctx        context.Context
 	collect    map[*lookupTranslator][]string
 	prefetched map[lookupResultKey]string // 预取结束后只读，可供并行回填共享
+	skipCache  bool                       // TranslateWithOptions(SkipCache)：本次调用绕过结果缓存
 	mu         *sync.Mutex                // 并行批量时多个 worker 共享一份 walk，用它保护 visited 集；顺序翻译为 nil
 	small      [4]visitKey                // 前几个指针目标放栈上，常见 DTO 不碰堆
 	n          int
@@ -239,6 +241,8 @@ type translateOpts struct {
 	ctx        context.Context
 	parallel   bool
 	noPrefetch bool
+	workers    int // 并行 worker 上限；0 表示用 Config.Performance.MaxConcurrency / GOMAXPROCS
+	skipCache  bool
 	prefetched map[lookupResultKey]string
 }
 
@@ -247,6 +251,9 @@ func WithContext(ctx context.Context) Option { return func(o *translateOpts) { o
 
 // WithParallel 切片长度 >= 10 时用 worker pool 并行翻译（等价于 BatchTranslate(items, true)）
 func WithParallel() Option { return func(o *translateOpts) { o.parallel = true } }
+
+// withoutCache 让本次调用的 DB 类查询绕过结果缓存（TranslateWithOptions(SkipCache) 内部使用）
+func withoutCache() Option { return func(o *translateOpts) { o.skipCache = true } }
 
 // WithoutPrefetch 关闭切片批量前的 DB 预取（默认：元素数 >= Config.Performance.BatchQueryThreshold 时，
 // 先收集所有 DB 类字段的 key，按分组一次 IN 查询预热缓存，把 N+1 变成 1）
@@ -289,7 +296,7 @@ func (dm *DictManager) TranslateWith(v any, opts ...Option) error {
 	if rv.Kind() != reflect.Struct {
 		return ErrNotStruct
 	}
-	return dm.translateStructV(rv, &walk{ctx: o.ctx}, false)
+	return dm.translateStructV(rv, &walk{ctx: o.ctx, skipCache: o.skipCache}, false)
 }
 
 // translateSliceOpts 顶层切片：预取 → 并行 / 顺序
@@ -298,16 +305,16 @@ func (dm *DictManager) translateSliceOpts(sliceValue reflect.Value, o *translate
 		return err
 	}
 	if o.parallel && sliceValue.Len() >= 10 {
-		return dm.batchTranslateParallel(sliceValue, o.ctx, o.prefetched)
+		return dm.batchTranslateParallel(sliceValue, o.ctx, o.prefetched, o.workers, o.skipCache)
 	}
-	return dm.translateSlice(sliceValue, o.ctx, o.prefetched)
+	return dm.translateSlice(sliceValue, o.ctx, o.prefetched, o.skipCache)
 }
 
 // translateSlice 翻译顶层切片：整个切片共享一份 visited。
 // 顶层元素本身不记 visited（平铺 []*Row 零开销），只记从元素内部经指针到达的目标，
 // 所以父子链 / 树形数据里被多个元素共享的子图只走一次，总体 O(n) 而不是 O(n²)。
-func (dm *DictManager) translateSlice(sliceValue reflect.Value, ctx context.Context, prefetched map[lookupResultKey]string) error {
-	w := &walk{ctx: ctx, prefetched: prefetched}
+func (dm *DictManager) translateSlice(sliceValue reflect.Value, ctx context.Context, prefetched map[lookupResultKey]string, skipCache bool) error {
+	w := &walk{ctx: ctx, prefetched: prefetched, skipCache: skipCache}
 	for i := 0; i < sliceValue.Len(); i++ {
 		elem, ok := sliceElemStruct(sliceValue.Index(i))
 		if !ok {
@@ -351,7 +358,7 @@ func (dm *DictManager) prefetchSlice(sliceValue reflect.Value, o *translateOpts)
 	}
 	o.prefetched = make(map[lookupResultKey]string)
 	for lt, keys := range w.collect {
-		if err := lt.mgr.prefetch(ctx, lt.group, lt.parts, keys, o.prefetched); err != nil {
+		if err := lt.mgr.prefetch(ctx, lt.group, lt.parts, keys, o.prefetched, o.skipCache); err != nil {
 			return err
 		}
 	}
@@ -607,7 +614,9 @@ func (dm *DictManager) translateSliceV(sliceValue reflect.Value, seen *walk) err
 	return nil
 }
 
-// translateField 翻译字段
+// translateField 翻译字段（内存字典，dict 标签）。
+// 源字段支持 string 与整数（int/uint 全尺寸）：整数按十进制字符串查表，
+// 与 enum / translate / db 等标签的行为保持一致。
 func (dm *DictManager) translateField(field reflect.Value, fieldCfg *fieldConfig, structValue reflect.Value) error {
 	// 获取字典（原子读注册表快照，无锁；字典名已在配置缓存里拆好）
 	dict := dm.loadReg().dicts[fieldCfg.dictName]
@@ -615,12 +624,23 @@ func (dm *DictManager) translateField(field reflect.Value, fieldCfg *fieldConfig
 		return nil // 字典不存在，跳过
 	}
 
-	// 获取源字段值
-	if field.Kind() != reflect.String {
-		return nil // 只支持字符串类型
+	// 获取目标字段名
+	if fieldCfg.targetField == "" {
+		return nil
 	}
 
-	sourceValue := field.String()
+	// 取源值（整数按十进制字符串，和 DB 类翻译器的键格式一致）
+	var sourceValue string
+	switch field.Kind() {
+	case reflect.String:
+		sourceValue = field.String()
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		sourceValue = strconv.FormatInt(field.Int(), 10)
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		sourceValue = strconv.FormatUint(field.Uint(), 10)
+	default:
+		return nil // 其他类型不支持，跳过
+	}
 	if sourceValue == "" {
 		return nil
 	}
@@ -628,12 +648,6 @@ func (dm *DictManager) translateField(field reflect.Value, fieldCfg *fieldConfig
 	// 获取翻译后的值
 	translatedValue := dict[sourceValue]
 	if translatedValue == "" {
-		return nil
-	}
-
-	// 获取目标字段名
-	dictFieldTag := fieldCfg.targetField
-	if dictFieldTag == "" {
 		return nil
 	}
 
@@ -651,7 +665,7 @@ func (dm *DictManager) translateField(field reflect.Value, fieldCfg *fieldConfig
 	for i := 0; i < structType.NumField(); i++ {
 		structField := structType.Field(i)
 		// 支持字段名匹配（大小写不敏感）
-		if structField.Name == dictFieldTag || strings.EqualFold(structField.Name, dictFieldTag) {
+		if structField.Name == fieldCfg.targetField || strings.EqualFold(structField.Name, fieldCfg.targetField) {
 			targetField := structValue.Field(i)
 			if targetField.CanSet() && targetField.Kind() == reflect.String {
 				targetField.SetString(translatedValue)
@@ -689,7 +703,13 @@ func (dm *DictManager) translateFieldWithTranslator(field reflect.Value, fieldCf
 	// 调用翻译器：带 ctx 且翻译器支持时走 ContextTranslator
 	var translatedValue string
 	var err error
-	if lt, ok := fieldCfg.translator.(*lookupTranslator); ok && w.prefetched != nil {
+	if lt, ok := fieldCfg.translator.(*lookupTranslator); ok && w.skipCache {
+		ctx := w.ctx
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		translatedValue, err = lt.mgr.lookupDirect(ctx, lt.parts, fmt.Sprintf("%v", sourceValue), w.prefetched)
+	} else if lt, ok := fieldCfg.translator.(*lookupTranslator); ok && w.prefetched != nil {
 		ctx := w.ctx
 		if ctx == nil {
 			ctx = context.Background()

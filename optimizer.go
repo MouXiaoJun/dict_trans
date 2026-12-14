@@ -163,7 +163,8 @@ func (s *StrategyManager) GetStrategy(name string) TranslateStrategy {
 	return s.defaultStrategy
 }
 
-// DefaultTranslateStrategy 默认翻译策略
+// DefaultTranslateStrategy 默认翻译策略：直接委托给默认管理器，等价于 dict.Translate。
+// 旧版本这里返回 nil 什么都没做——被设为默认策略后翻译会静默失效。
 type DefaultTranslateStrategy struct{}
 
 func (s *DefaultTranslateStrategy) Name() string {
@@ -171,9 +172,14 @@ func (s *DefaultTranslateStrategy) Name() string {
 }
 
 func (s *DefaultTranslateStrategy) Translate(ctx *TranslateContext) error {
-	// 默认策略：使用现有的翻译逻辑
-	// 这里可以调用现有的翻译器
-	return nil
+	if ctx == nil || ctx.SourceValue == nil {
+		return nil
+	}
+	err := defaultManager.Translate(ctx.SourceValue)
+	if ctx.Error == nil {
+		ctx.Error = err
+	}
+	return err
 }
 
 // PerformanceMonitor 性能监控器
@@ -250,21 +256,22 @@ func (m *Metric) GetAverageTime() int64 {
 	return m.TotalTime / m.Count
 }
 
-// TranslateOptions 翻译选项
+// TranslateOptions 翻译选项（经 TranslateWithOptions / Framework.Translate 生效）。
+// 已接入：Strategy、Parallel、SkipCache、Context；BatchMode 仍为保留字段。
 type TranslateOptions struct {
-	// 使用策略
+	// 使用策略（Framework.Translate 消费；为空时走默认翻译）
 	Strategy string
 
-	// 跳过缓存
+	// 跳过结果缓存：本次调用的 DB 类查询直接打到后端，不读也不写结果缓存
 	SkipCache bool
 
-	// 批量模式
+	// 批量模式：保留字段，尚未接入
 	BatchMode bool
 
-	// 并行处理
+	// 并行处理：切片且长度 >= 10 时用 worker pool（等价于 WithParallel）
 	Parallel bool
 
-	// 自定义上下文
+	// 自定义上下文：会作为 TranslateContext.Metadata 交给中间件
 	Context map[string]any
 }
 
@@ -276,7 +283,7 @@ type BatchOptions struct {
 	// 批量查询优化
 	BatchQuery bool
 
-	// 并发数
+	// 并发数：本次并行批量的 worker 上限，<=0 时用 Config.Performance.MaxConcurrency
 	Concurrency int
 }
 
@@ -305,7 +312,7 @@ func (dm *DictManager) TranslateBatch(items any, options *BatchOptions) error {
 	}
 
 	// BatchQuery=false 关闭 DB 预取；Parallel 且长度达到 ParallelThreshold 时并行
-	o := &translateOpts{noPrefetch: !options.BatchQuery}
+	o := &translateOpts{noPrefetch: !options.BatchQuery, workers: options.Concurrency}
 	if options.Parallel && rv.Len() >= GetConfig().Performance.ParallelThreshold {
 		o.parallel = true
 	}
@@ -317,15 +324,20 @@ func TranslateWithOptions(v any, options *TranslateOptions) error {
 	return defaultManager.TranslateWithOptions(v, options)
 }
 
-// TranslateWithOptions 使用选项翻译（实例方法）
+// TranslateWithOptions 使用选项翻译（实例方法）。
+// options 为 nil 时等价于 Translate，但中间件仍会执行。
 func (dm *DictManager) TranslateWithOptions(v any, options *TranslateOptions) error {
-	// ponytail: options 目前只由 Framework.Translate 用于策略分发，这里暂未消费；需要时再接
-	// 应用中间件
-	ctx := &TranslateContext{
-		Metadata: make(map[string]any),
+	ctx := &TranslateContext{SourceValue: v}
+	if options != nil && len(options.Context) > 0 {
+		ctx.Metadata = make(map[string]any, len(options.Context))
+		for k, val := range options.Context {
+			ctx.Metadata[k] = val
+		}
+	} else {
+		ctx.Metadata = make(map[string]any)
 	}
 
-	// BeforeTranslate 中间件
+	// BeforeTranslate 中间件（配置是不可变快照，遍历期间不会被注册改写）
 	config := GetConfig()
 	for _, middleware := range config.Extensions.Middlewares {
 		if err := middleware.BeforeTranslate(ctx); err != nil {
@@ -336,8 +348,17 @@ func (dm *DictManager) TranslateWithOptions(v any, options *TranslateOptions) er
 		}
 	}
 
-	// 执行翻译
-	err := dm.Translate(v)
+	// 执行翻译，消费 Parallel / SkipCache
+	opts := make([]Option, 0, 2)
+	if options != nil {
+		if options.Parallel {
+			opts = append(opts, WithParallel())
+		}
+		if options.SkipCache {
+			opts = append(opts, withoutCache())
+		}
+	}
+	err := dm.TranslateWith(v, opts...)
 	if err != nil {
 		ctx.Error = err
 	}

@@ -3,8 +3,13 @@ package dict
 import (
 	"context"
 	"reflect"
+	"runtime"
 	"sync"
 )
+
+// parallelMinChunk 分发给单个 worker 的最小元素数。按元素分片时每个元素都要过一遍
+// 调度循环，元素很多时分片过细反而更慢；一次至少给它这么多。
+const parallelMinChunk = 256
 
 // BatchTranslate 批量翻译（支持并行处理）
 // items: 要翻译的切片指针
@@ -33,17 +38,31 @@ func (dm *DictManager) BatchTranslate(items any, parallel bool) error {
 // batchTranslateParallel 并行批量翻译
 // 任一 worker 出错即通知其他 worker 停止，返回第一个错误。
 // ponytail: 需要超时/取消时再加 BatchTranslateContext
-func (dm *DictManager) batchTranslateParallel(sliceValue reflect.Value, ctx context.Context, prefetched map[lookupResultKey]string) error {
+func (dm *DictManager) batchTranslateParallel(sliceValue reflect.Value, ctx context.Context, prefetched map[lookupResultKey]string, overrideWorkers int, skipCache bool) error {
 	length := sliceValue.Len()
 	var ctxDone <-chan struct{} // ctx 为 nil 时保持 nil channel，select 里永远不就绪
 	if ctx != nil {
 		ctxDone = ctx.Done()
 	}
 
-	// 使用 worker pool 模式，避免创建过多 goroutine
-	workerCount := 10
-	if length < workerCount {
+	// worker 数：本次调用的 Concurrency（BatchOptions.Concurrency）优先，其次
+	// Config.Performance.MaxConcurrency（<=0 时用 GOMAXPROCS），再按 parallelMinChunk 收敛，
+	// 避免小批量开一堆 goroutine
+	workerCount := overrideWorkers
+	if workerCount <= 0 {
+		workerCount = GetConfig().Performance.MaxConcurrency
+	}
+	if workerCount <= 0 {
+		workerCount = runtime.GOMAXPROCS(0)
+	}
+	if byChunk := (length + parallelMinChunk - 1) / parallelMinChunk; workerCount > byChunk {
+		workerCount = byChunk
+	}
+	if workerCount > length {
 		workerCount = length
+	}
+	if workerCount < 1 {
+		workerCount = 1
 	}
 
 	var wg sync.WaitGroup
@@ -57,7 +76,7 @@ func (dm *DictManager) batchTranslateParallel(sliceValue reflect.Value, ctx cont
 	// 避免两个 goroutine 同时写同一个字段。顶层元素本身不记（平铺 []*Row 不碰锁）——
 	// 同一指针作为顶层元素重复出现时会被并发翻译，调用方需自行去重（见 README 限制）。
 	// ponytail: 单把互斥锁，只在 mark 嵌套指针目标时持有；成为瓶颈再分片
-	shared := &walk{ctx: ctx, mu: &sync.Mutex{}, prefetched: prefetched}
+	shared := &walk{ctx: ctx, mu: &sync.Mutex{}, prefetched: prefetched, skipCache: skipCache}
 
 	// 每个 worker 处理一部分数据
 	chunkSize := (length + workerCount - 1) / workerCount
@@ -86,11 +105,14 @@ func (dm *DictManager) batchTranslateParallel(sliceValue reflect.Value, ctx cont
 					return
 				default:
 				}
-				elem, ok := sliceElemStruct(sliceValue.Index(j))
+				raw := sliceValue.Index(j)
+				elem, ok := sliceElemStruct(raw)
 				if !ok {
 					continue
 				}
-				if err := dm.translateStructV(elem, shared, false); err != nil {
+				// 指针元素本身也记 visited：它可能同时是另一个元素（甚至本切片里更早的元素）的
+				// 嵌套指针目标。不记的话两个 worker 会并发写同一个对象。
+				if err := dm.translateStructV(elem, shared, raw.Kind() == reflect.Ptr); err != nil {
 					errChan <- err
 					closeOnce.Do(func() { close(done) })
 					return

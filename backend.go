@@ -186,8 +186,31 @@ func (m *lookupManager) lookup(ctx context.Context, group string, parts []string
 	return v, nil
 }
 
-// prefetch 批量预热：只查未命中缓存的 key；后端不支持批量则什么都不做（后续按单 key 走）
-func (m *lookupManager) prefetch(ctx context.Context, group string, parts []string, keys []string, results map[lookupResultKey]string) error {
+// lookupDirect 走一次真实后端查询，完全不读也不写结果缓存（TranslateWithOptions(SkipCache)）。
+// results 只用于同一次调用内的去重，不跨调用保留。
+func (m *lookupManager) lookupDirect(ctx context.Context, parts []string, key string, results map[lookupResultKey]string) (string, error) {
+	b := m.backend.Load()
+	if b == nil {
+		return "", fmt.Errorf("%s translator not registered", m.name)
+	}
+	group := cacheGroup(parts)
+	rk := lookupResultKey{b, group, key}
+	if v, ok := results[rk]; ok {
+		return v, nil
+	}
+	v, err := b.one(ctx, parts, key)
+	if err != nil {
+		return "", err
+	}
+	if results != nil {
+		results[rk] = v
+	}
+	return v, nil
+}
+
+// prefetch 批量预热：只查未命中缓存的 key；后端不支持批量则什么都不做（后续按单 key 走）。
+// skipCache=true 时只填本次调用的 results，不读也不写结果缓存。
+func (m *lookupManager) prefetch(ctx context.Context, group string, parts []string, keys []string, results map[lookupResultKey]string, skipCache bool) error {
 	b := m.backend.Load()
 	if b == nil || b.many == nil {
 		return nil
@@ -204,14 +227,18 @@ func (m *lookupManager) prefetch(ctx context.Context, group string, parts []stri
 			continue
 		}
 		cacheKey := cacheGroup([]string{group, k})
-		if v, ok := b.cache.get(cacheKey); ok {
-			results[resultKey] = v
-			continue
+		if !skipCache {
+			if v, ok := b.cache.get(cacheKey); ok {
+				results[resultKey] = v
+				continue
+			}
 		}
 		opt.AddQuery(group, k, func(v string, err error) {
 			if err == nil {
 				results[resultKey] = v
-				b.cache.set(cacheKey, v)
+				if !skipCache {
+					b.cache.set(cacheKey, v)
+				}
 			}
 		})
 	}

@@ -50,10 +50,14 @@ func maskEmail(s string) string {
 }
 
 // maskName 保留首字符，其余掩掉：张三 → 张*，张三四 → 张**。
+// 单字符姓名也要掩掉（旧版本 len<=1 直接返回原文，等于泄露）。
 func maskName(s string) string {
 	r := []rune(s)
-	if len(r) <= 1 {
-		return s
+	switch len(r) {
+	case 0:
+		return ""
+	case 1:
+		return "*"
 	}
 	return string(r[:1]) + strings.Repeat("*", len(r)-1)
 }
@@ -65,6 +69,29 @@ func maskAll(s string) string {
 
 // maskErr 构建期发现的脱敏配置错误。
 type maskErr struct{ field, name string }
+
+// derefString 沿指针 / 接口链取到可写的字符串值；不可解、为 nil 或不是字符串时 ok=false。
+func derefString(v reflect.Value) (reflect.Value, bool) {
+	for v.IsValid() && (v.Kind() == reflect.Ptr || v.Kind() == reflect.Interface) {
+		if v.IsNil() {
+			return reflect.Value{}, false
+		}
+		v = v.Elem()
+	}
+	if v.IsValid() && v.Kind() == reflect.String && v.CanSet() {
+		return v, true
+	}
+	return reflect.Value{}, false
+}
+
+// isNilish 值为 nil 指针 / 接口 / map / 切片等：没有明文可脱敏，不算错误。
+func isNilish(v reflect.Value) bool {
+	switch v.Kind() {
+	case reflect.Ptr, reflect.Interface, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan:
+		return v.IsNil()
+	}
+	return false
+}
 
 // maskFieldConfig 单字段脱敏配置（getMaskConfig 时一次算好，脱敏热路径零解析）。
 type maskFieldConfig struct {
@@ -179,14 +206,21 @@ func (dm *DictManager) maskStruct(rv reflect.Value, path string, errs *[]string,
 	}
 	for _, fc := range cfg.fields {
 		fv := rv.Field(fc.fieldIndex)
-		fieldName := path + rv.Type().Field(fc.fieldIndex).Name
+		fieldType := rv.Type().Field(fc.fieldIndex)
+		fieldName := path + fieldType.Name
 
-		// 字符串字段：应用格式；非字符串字段带 tag 时忽略格式，仅当嵌套时继续递归。
+		// 字符串字段（含 *string / 别名类型的字符串）：应用格式。
+		// 带格式的非字符串字段不能静默跳过——那样敏感值会原样留下，必须报错。
 		if fc.format != nil {
-			if fv.Kind() == reflect.String {
-				fv.SetString(fc.format(fv.String()))
+			if sv, ok := derefString(fv); ok {
+				sv.SetString(fc.format(sv.String()))
 				continue
 			}
+			if isNilish(fv) || isStringKind(fieldType.Type) {
+				continue // 字符串字段但不可写 / 为 nil：没有明文可脱敏
+			}
+			*errs = append(*errs, fmt.Sprintf("字段 %s: mask 格式只作用于字符串字段，实际类型 %s",
+				fieldName, fieldType.Type))
 		}
 		if fc.nested == nestedNone || !fv.IsValid() {
 			continue
@@ -225,6 +259,16 @@ func (dm *DictManager) maskStruct(rv reflect.Value, path string, errs *[]string,
 			}
 		}
 	}
+}
+
+// isStringKind 判断类型（可经指针链）是否最终为字符串。
+// 注意不对 Interface 取 Elem——reflect.Type.Elem 对接口会 panic，
+// 接口字段是否装着字符串只能运行时判断，装了就按"不可写"报错而不是静默跳过。
+func isStringKind(t reflect.Type) bool {
+	for t.Kind() == reflect.Ptr {
+		t = t.Elem()
+	}
+	return t.Kind() == reflect.String
 }
 
 // getMaskConfig 获取类型的脱敏配置（构建并缓存）。
