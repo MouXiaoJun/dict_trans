@@ -11,8 +11,11 @@ package audit
 
 import (
 	"context"
+	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	dict "github.com/MouXiaoJun/dict_trans"
 )
@@ -349,23 +352,188 @@ func TestLegacyWithContextCancels(t *testing.T) {
 	}
 }
 
-// D5 特征化：命名默认策略走的是 defaultManager，而不是 Framework 自己的 manager。
-// ⚠️ 这是已知缺陷：v1.3.4 修复后本断言需要反转（应翻译出 "启用"）。
-func TestKnownDefectD5_DefaultStrategyUsesGlobalManager(t *testing.T) {
-	// 用一个只注册在 f.manager 上的字典名，避免 defaultManager 恰好也有同名条目
+// D5 回归（v1.3.4 修复）：命名默认策略必须走 Framework 自己的 manager，
+// 并且与普通翻译路径共享同一套语义（中间件 / 选项 / 错误 / 指标一次）。
+func TestDefaultStrategyUsesFrameworkManager(t *testing.T) {
+	// 只注册在 f.manager 上的字典名：若仍走 defaultManager，结果会是空
 	type d5Row struct {
 		Code     string `dict:"audit_d5_only_on_framework" dictField:"CodeName"`
 		CodeName string
 	}
+	var middlewareCalls int64
+	cfg := *dict.GetConfig()
+	cfg.Extensions.Middlewares = []dict.Middleware{mwFunc(func(ctx *dict.TranslateContext) {
+		atomic.AddInt64(&middlewareCalls, 1)
+		if ctx.Metadata["trace_id"] != "t-d5" { // 选项必须继续生效
+			t.Errorf("Metadata 未传到中间件: %#v", ctx.Metadata)
+		}
+	})}
+	dict.SetConfig(&cfg)
+	t.Cleanup(func() {
+		c := *dict.GetConfig()
+		c.Extensions.Middlewares = nil
+		dict.SetConfig(&c)
+	})
+
 	f := dict.NewFramework(nil)
 	f.RegisterDict("audit_d5_only_on_framework", map[string]string{"1": "启用"})
 	f.Strategies.SetDefaultStrategy(&dict.DefaultTranslateStrategy{})
 
 	r := &d5Row{Code: "1"}
-	if err := f.Translate(r, &dict.TranslateOptions{Strategy: "any"}); err != nil {
+	err := f.Translate(r, &dict.TranslateOptions{
+		Strategy: "any", // 解析到上面的内置默认策略
+		Context:  map[string]any{"trace_id": "t-d5"},
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if r.CodeName != "" {
-		t.Fatalf("D5 已修复？命名策略不应再绕过 f.manager；当前=%q", r.CodeName)
+	if r.CodeName != "启用" {
+		t.Fatalf("命名默认策略应使用 f.manager 的字典，得到 %q", r.CodeName)
+	}
+	if atomic.LoadInt64(&middlewareCalls) != 1 {
+		t.Fatalf("中间件应如同普通路径被执行一次，实际 %d", middlewareCalls)
+	}
+	if m := f.GetMetrics()["translate"]; m == nil || m.Count != 1 {
+		t.Fatalf("指标应只记录一次: %+v", m)
 	}
 }
+
+// D5 回归：默认策略路径上的翻译器错误必须正常返回（不能被策略层吞掉）。
+func TestDefaultStrategyPropagatesErrors(t *testing.T) {
+	boom := errors.New("boom")
+	f := dict.NewFramework(nil)
+	type row struct {
+		Code     string `translate:"audit_d5_boom" dictField:"CodeName"`
+		CodeName string
+	}
+	f.RegisterTranslator("audit_d5_boom", dict.TranslatorFunc(func(any, string, string) (string, error) {
+		return "", boom
+	}))
+	f.Strategies.SetDefaultStrategy(&dict.DefaultTranslateStrategy{})
+
+	err := f.Translate(&row{Code: "1"}, &dict.TranslateOptions{Strategy: "any"})
+	if !errors.Is(err, boom) {
+		t.Fatalf("错误应原样返回，得到 %v", err)
+	}
+}
+
+// D5 回归：自定义策略仍保留扩展语义（用户自己决定翻译什么）。
+func TestCustomStrategyKeepsExtensionSemantics(t *testing.T) {
+	f := dict.NewFramework(nil)
+	f.Strategies.RegisterStrategy(customStrategy{})
+	r := &customRow{Code: "1"}
+	if err := f.Translate(r, &dict.TranslateOptions{Strategy: "custom-audit"}); err != nil {
+		t.Fatal(err)
+	}
+	if r.CodeName != "custom:1" {
+		t.Fatalf("自定义策略应完全接管: %q", r.CodeName)
+	}
+}
+
+type customRow struct {
+	Code     string `dict:"audit_custom_strategy" dictField:"CodeName"`
+	CodeName string
+}
+
+type customStrategy struct{}
+
+func (customStrategy) Name() string { return "custom-audit" }
+
+func (customStrategy) Translate(ctx *dict.TranslateContext) error {
+	if r, ok := ctx.SourceValue.(*customRow); ok {
+		r.CodeName = "custom:" + r.Code
+		ctx.Result = r.CodeName
+	}
+	return nil
+}
+
+// D5 回归：命名默认策略路径上，Parallel 选项必须真正生效（与普通路径一致）。
+func TestDefaultStrategyHonorsParallelOption(t *testing.T) {
+	probe := newAuditProbe(2) // 2 个并发会合即放行：确定性观测，不依赖机器核数/调度
+	f := dict.NewFramework(nil)
+	f.RegisterTranslator("audit_d5_parallel", probe.translator())
+	f.Strategies.SetDefaultStrategy(&dict.DefaultTranslateStrategy{})
+
+	type row struct {
+		Code     string `translate:"audit_d5_parallel" dictField:"CodeName"`
+		CodeName string
+	}
+	items := make([]row, 1024)
+	for i := range items {
+		items[i].Code = "x"
+	}
+	if err := f.Translate(&items, &dict.TranslateOptions{Strategy: "named", Parallel: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := probe.peak(); got < 2 {
+		t.Fatalf("命名默认策略路径未应用 Parallel：并发峰值 = %d", got)
+	}
+	if items[0].CodeName != "ok" {
+		t.Fatalf("翻译未生效: %q", items[0].CodeName)
+	}
+}
+
+// D5 回归：命名默认策略路径上，SkipCache 必须真正绕过结果缓存。
+func TestDefaultStrategyHonorsSkipCacheOption(t *testing.T) {
+	be := newBackend()
+	dict.RegisterDictTableTranslator(be)
+	dict.ClearDictTableCache()
+	t.Cleanup(dict.ClearDictTableCache)
+
+	f := dict.NewFramework(nil)
+	f.Strategies.SetDefaultStrategy(&dict.DefaultTranslateStrategy{})
+
+	if err := f.Translate(&tableRow{Sex: "1"}, &dict.TranslateOptions{Strategy: "named"}); err != nil {
+		t.Fatal(err)
+	}
+	before := be.queries()
+
+	// 带 SkipCache：即使缓存里有值也必须重新回源
+	r := &tableRow{Sex: "1"}
+	if err := f.Translate(r, &dict.TranslateOptions{Strategy: "named", SkipCache: true}); err != nil {
+		t.Fatal(err)
+	}
+	if be.queries() == before {
+		t.Fatal("命名默认策略路径未应用 SkipCache：仍然命中缓存")
+	}
+	if r.SexName != "男" {
+		t.Fatalf("翻译结果: %q", r.SexName)
+	}
+}
+
+// auditProbe 用栅栏会合**确定性**观测并发度（忙等写法在少核 CI 上会偶发观测不到并发）。
+type auditProbe struct {
+	want    int64
+	arrived int64
+	once    sync.Once
+	gate    chan struct{}
+	inF     int64
+	peakV   int64
+}
+
+func newAuditProbe(want int) *auditProbe {
+	return &auditProbe{want: int64(want), gate: make(chan struct{})}
+}
+
+func (p *auditProbe) translator() dict.Translator {
+	return dict.TranslatorFunc(func(any, string, string) (string, error) {
+		cur := atomic.AddInt64(&p.inF, 1)
+		for {
+			old := atomic.LoadInt64(&p.peakV)
+			if cur <= old || atomic.CompareAndSwapInt64(&p.peakV, old, cur) {
+				break
+			}
+		}
+		if atomic.AddInt64(&p.arrived, 1) >= p.want {
+			p.once.Do(func() { close(p.gate) })
+		}
+		select {
+		case <-p.gate:
+		case <-time.After(2 * time.Second):
+		}
+		atomic.AddInt64(&p.inF, -1)
+		return "ok", nil
+	})
+}
+
+func (p *auditProbe) peak() int64 { return atomic.LoadInt64(&p.peakV) }

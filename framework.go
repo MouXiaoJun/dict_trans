@@ -76,10 +76,16 @@ func (f *Framework) Translate(v any, options ...*TranslateOptions) error {
 		opts = &TranslateOptions{}
 	}
 
-	// 使用策略，否则默认翻译；耗时与错误记入 PerformanceMonitor（GetMetrics()["translate"]）
+	// 策略解析：内置默认策略等同于"没有策略"，一律走 manager 的普通翻译路径，
+	// 保证 Parallel / SkipCache / Metadata / 中间件 / 错误传播与普通调用一致；
+	// 只有用户自定义策略才走扩展入口（由用户自己决定执行什么）。
 	start := time.Now()
 	var err error
-	if strategy := f.strategyFor(opts.Strategy); strategy != nil {
+	strategy := f.strategyFor(opts.Strategy)
+	if _, builtinDefault := strategy.(*DefaultTranslateStrategy); builtinDefault {
+		strategy = nil
+	}
+	if strategy != nil {
 		err = strategy.Translate(&TranslateContext{
 			SourceValue: v,
 			Metadata:    make(map[string]any),

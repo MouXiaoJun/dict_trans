@@ -5,19 +5,36 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.3.4] - Unreleased
+
+### Fixed
+
+- **解包器注册与翻译并发会 data race**（D1）：`RegisterUnWrapper` 原实现是普通 slice append，
+  与 `Translate` 的遍历共享同一 slice。现在解包器注册表改为写时复制（`atomic.Pointer`），
+  与包文档 "all functions are safe for concurrent use" 的承诺一致；读路径一次原子 Load。
+- **`StrategyManager` 无并发保护**（D4）：`Framework.Strategies` 是公开字段，注册与读取并发会
+  data race。现在读走 `RLock`、注册/设置默认走 `Lock`。
+- **持锁调用用户代码（锁重入风险，D4 同类）**：`StrategyManager.RegisterStrategy` 原实现在锁内调用
+  `strategy.Name()`、`RegisterTranslatorFactory` 在配置锁内调用 `factory.Type()`、
+  `PreloadManager.Preload` 在锁内执行 `loader`（通常是数据库查询）。现在三者都改为**先在锁外
+  取得用户实现的返回值 / 执行回调**，再持锁更新内部状态，避免自死锁与长时间持锁。
+- **`DefaultTranslateStrategy` 绕过所属 Framework 的 manager**（D5）：命名默认策略原先直接调用
+  `defaultManager`，导致"在 Framework 上注册的字典/翻译器 + 命名策略"翻译为空。现在
+  `Framework.Translate` 解析到内置默认策略时，走与该 Framework 普通翻译**完全相同的那次调用**，
+  因此 `Parallel` / `SkipCache` / `Metadata` / 中间件 / 错误传播全部保持一致，指标仍只记一次。
+  自定义策略的扩展语义不变。
 
 ### Added
 
-- `tools/apibaseline`：stdlib-only 的公开 API 基线工具（`go/ast` + `go/types`），
-  输出可机器 diff 的声明行；`tools/apibaseline/baseline-v1.3.3.txt` 为基线。
-- `tests/audit`：v1.4.0 架构评估的行为特征化测试（Legacy 行为基线，进默认 CI）；
-  `race_probe_test.go` 用 `//go:build auditrace` 隔离会主动触发 race 的探针。
-- `docs/architecture-assessment-v1.4.md`（rev2）与 `docs/adr/0002-runtime-state-ownership.md`（提议）。
+- `tests/audit`：架构评估的行为特征化测试与并发回归测试（默认 CI 执行）；
+  `risk_test.go` 用 `//go:build auditrace` 归档"违反契约用法"的别名风险探针。
+- `tools/apibaseline`：`go/ast` + `go/types` 的公开 API 基线工具与 v1.3.3 基线文件。
 
 ### Notes
 
-- 以上仅为文档与测试/工具资产，**不改变库的任何行为或公开 API**。
+- 无公开 API 变更（`apibaseline` 对 v1.3.3 基线 0 行差异）。
+- 行为变化仅一处：D5 修复使"Framework + 命名默认策略"从"返回空结果"变为"正确翻译"，
+  属于缺陷修复，依赖旧行为的调用方需要复核。
 
 ## [1.3.3] - 2026-12-13
 

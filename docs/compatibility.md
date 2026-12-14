@@ -61,6 +61,17 @@ map 遍历顺序），只看趋势不看小数位。
 - `dict:` 标签支持整数源字段（与 `enum`/`translate`/`db` 一致，按十进制字符串查表）。
 - 并行批量：顶层指针元素也记入 visited 集，“同一指针作为顶层元素重复出现”不再需要调用方去重。
 
+### v1.3.4
+
+- 解包器注册（`RegisterUnWrapper`）改为写时复制：可以与翻译并发调用，行为不变。
+- `Framework.Strategies` 的注册/读取加锁：行为不变，只是不再有 data race。
+- 注册路径不再持内部锁调用用户代码：`strategy.Name()`、`factory.Type()`、`PreloadManager.Preload`
+  的 loader 都在锁外执行。含义：这些回调里可以安全地回调同一个对象（例如在 `Name()` 里查策略），
+  且 `Preload` 的 loader 执行期间不再阻塞 `Get`。
+- **行为变化（缺陷修复）**：`Framework.Translate` 使用命名默认策略、且该策略即
+  `DefaultTranslateStrategy` 时，现在走该 Framework 自己的 manager 与普通翻译路径
+  （修复前会绕到 `defaultManager`，通常会得到空结果）。依赖"空结果"的调用方需要复核。
+
 ### v1.3.3
 
 - 仅工程结构治理（同包拆文件、测试文件改名、文档归位）。无 API 与行为变更。

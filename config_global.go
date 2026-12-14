@@ -117,14 +117,16 @@ func RegisterPlugin(plugin Plugin) error {
 	return nil
 }
 
-// RegisterTranslatorFactory 注册翻译器工厂（并发安全）
+// RegisterTranslatorFactory 注册翻译器工厂（并发安全）。
+// 先在锁外取 factory.Type()：它由调用方实现，持锁调用有锁重入风险。
 func RegisterTranslatorFactory(factory TranslatorFactory) {
+	kind := factory.Type()
 	updateConfig(func(c *Config) {
 		factories := make(map[string]TranslatorFactory, len(c.Extensions.TranslatorFactories)+1)
 		for k, v := range c.Extensions.TranslatorFactories {
 			factories[k] = v
 		}
-		factories[factory.Type()] = factory
+		factories[kind] = factory
 		c.Extensions.TranslatorFactories = factories
 	})
 }
