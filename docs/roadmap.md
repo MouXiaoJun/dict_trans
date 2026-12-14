@@ -15,11 +15,20 @@
 - 测试命名治理，文档归入 `docs/`，新增 architecture / compatibility / roadmap + ADR
 - 约束：公开 API 与行为零变化
 
+## v1.4.0 评估（进行中，不实施）
+
+架构评估已完成：[architecture-assessment-v1.4.md](architecture-assessment-v1.4.md)，
+结论记录在 [adr/0002-runtime-state-ownership.md](adr/0002-runtime-state-ownership.md)（状态：提议，待 Owner 决策）。
+
+要点：`DictManager` 成为运行时状态（枚举 / DB 后端 / 结果缓存 / 配置视图）的唯一所有者，
+包级 API 继续作为默认实例的薄委托，`Framework` 收敛为门面。评估同时确认了 5 个缺陷
+（unwrapper 竞态、`SetConfig` 别名 race、注册丢失更新、策略注册无锁、默认策略走错管理器）。
+
 ## 待评估（无排期）
 
 以下按“需要先回答的问题”列出，先说清边界再动手。
 
-### A. 实例隔离补全（原提议 v1.4.0 的一部分）
+### A. 实例隔离补全（已并入上面的 v1.4.0 评估）
 
 现状：`NewDictManager()` 只隔离字典/自定义翻译器/脱敏格式；枚举、DB 后端与结果缓存、
 全局配置都是进程级共享（见 [architecture.md §5](architecture.md#5-并发模型)）。

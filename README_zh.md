@@ -615,6 +615,7 @@ go run main.go
 | [docs/performance.md](docs/performance.md) | 性能测量方法、实测快照与结论 |
 | [docs/compatibility.md](docs/compatibility.md) | 兼容承诺、版本策略、发布验收清单、已记录的行为变更 |
 | [docs/roadmap.md](docs/roadmap.md) | 非承诺的路线图与待评估事项 |
+| [docs/architecture-assessment-v1.4.md](docs/architecture-assessment-v1.4.md) | v1.4.0 架构可行性评估：状态所有权、缺陷清单、目标架构、兼容性与迁移 |
 | [docs/adr/](docs/adr/) | 架构决策记录（ADR） |
 
 ## License
