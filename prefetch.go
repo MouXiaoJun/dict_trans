@@ -9,7 +9,7 @@ import (
 // 每组一次批量查询预热结果缓存（后端不支持批量则跳过）。元素类型不可能含 DB 类字段时零开销。
 func (dm *DictManager) prefetchSlice(sliceValue reflect.Value, o *translateOpts) error {
 	n := sliceValue.Len()
-	if o.noPrefetch || n == 0 || n < GetConfig().Performance.BatchQueryThreshold {
+	if o.noPrefetch || n == 0 || n < dm.config().Performance.BatchQueryThreshold {
 		return nil
 	}
 	elemType := sliceValue.Type().Elem()

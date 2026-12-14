@@ -16,6 +16,7 @@ type DictManager struct {
 	configMutex     sync.RWMutex                   // 配置缓存互斥锁
 	maskConfigCache map[reflect.Type]*maskConfig   // 脱敏配置缓存（独立于翻译配置）
 	maskConfigMutex sync.RWMutex                   // 脱敏配置缓存互斥锁
+	rt              *managerRuntime                // 运行模式与实例配置；nil 表示零值实例（不可用）
 }
 
 // registry 字典与自定义翻译器注册表。读多写少（注册在启动期、翻译在热路径），
@@ -61,13 +62,20 @@ func (dm *DictManager) updateReg(fn func(*registry)) {
 	dm.reg.Store(next)
 }
 
-// NewDictManager 创建一个独立的字典管理器：有自己的字典 / 翻译器注册表与配置缓存，
+// NewDictManager 创建一个 Legacy 模式的字典管理器。
+//
+// Legacy 模式：字典 / 自定义翻译器 / 脱敏格式 / 解包器归本实例；枚举、DB 后端、
+// 结果缓存与配置读进程级单例（历史行为）。需要完整隔离请用 NewIsolatedManager。
+//
+// 注意：DictManager 只能由构造入口创建；零值 &DictManager{} 不可用（内部 map 未初始化），
+// 复制 DictManager 值同样不受支持。：有自己的字典 / 翻译器注册表与配置缓存，
 // 适合需要隔离的场景（多租户、测试）。包级函数使用内部的默认管理器。
 // 注意：DB / 字典表翻译的结果缓存仍是进程级的（围绕用户注册的后端），不随管理器隔离。
 func NewDictManager() *DictManager {
 	return &DictManager{
 		configCache:     make(map[reflect.Type]*structConfig),
 		maskConfigCache: make(map[reflect.Type]*maskConfig),
+		rt:              &managerRuntime{mode: modeLegacy},
 	}
 }
 

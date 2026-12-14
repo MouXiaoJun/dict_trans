@@ -50,7 +50,7 @@ func (dm *DictManager) batchTranslateParallel(sliceValue reflect.Value, ctx cont
 	// 避免小批量开一堆 goroutine
 	workerCount := overrideWorkers
 	if workerCount <= 0 {
-		workerCount = GetConfig().Performance.MaxConcurrency
+		workerCount = dm.config().Performance.MaxConcurrency
 	}
 	if workerCount <= 0 {
 		workerCount = runtime.GOMAXPROCS(0)

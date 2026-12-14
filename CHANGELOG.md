@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] — v1.4.0
+
+### Added
+
+- **P1 运行时绑定与配置所有权**（`isolated.go` / `runtime.go`）：
+  - `NewIsolatedManager(ManagerOptions) (*DictManager, error)`：隔离模式的构造入口。
+  - `ManagerOptions{Config *Config}`：配置在构造时结构化复制；`nil` 表示使用默认配置副本。
+  - `DictManager` 增加内部 runtime 绑定状态（模式 + 实例配置），零值实例不再被视为合法实例。
+  - 实例方法 `SetConfig(*Config) error` / `GetConfig() *Config`：Isolated 下互为独立快照
+    （`GetConfig` 返回副本）；Legacy 下与包级配置语义一致。
+  - 导出哨兵错误 `ErrInvalidConfig` / `ErrInvalidRegistration`，具体错误以 `%w` 包装，支持 `errors.Is`。
+  - 配置校验（构造期与实例级 `SetConfig` 共用）：负 TTL / 负阈值 / 负并发 / nil 中间件 / nil 插件 /
+    空或 nil 工厂 / typed nil `CustomCache` 一律报错；`MaxEntries <= 0` 仍为"不限容量"。
+  - 实例配置真正被消费：`BatchQueryThreshold`、`ParallelThreshold`、`MaxConcurrency`、中间件与
+    `Plugins`/`PreloadDicts` 的读取都走所属 manager 的配置视图。
+- `tests/audit/p1_runtime_test.go`：构造、校验矩阵（8 条非法 + 4 条合法边界）、配置隔离、
+  Legacy 对照、实例配置被消费、并发 `SetConfig`/`GetConfig`。
+
+### Notes
+
+- 本阶段**不改变 Legacy 行为**，也不改变既有公开 API 签名；新增 6 条公开声明（见契约 §13）。
+- 枚举 / DB 后端 / 结果缓存 / 解包器的实例化属 P2；`Framework` 相关属 P3。
+
 ## [1.3.4] - 2026-12-13
 
 ### Fixed
