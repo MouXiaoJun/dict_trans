@@ -25,9 +25,11 @@ type lookupManager struct {
 	name         string
 	backend      atomic.Pointer[lookupBackend] // 用户注册的后端，写时整体替换
 	cacheEnabled atomic.Bool
-	// cfg 提供"本管理器所属实例"的配置视图：Legacy → 全局快照，Isolated → 实例配置。
-	// 结果缓存的 TTL / 容量 / 开关 / 存储对象都从它读取，保证与后端快照同代。
+	// cfg 提供"本管理器所属实例"的配置视图（Legacy 动态读取）。
 	cfg func() *Config
+	// policy 非 nil 表示本管理器属于 Isolated 实例：新代次冻结该策略快照，
+	// 之后的配置变更只能通过换代次生效，旧代次永远用旧策略。
+	policy *cachePolicy
 }
 
 // lookupBackend 把三类后端接口统一成 one / many / load 三个能力；many / load 为 nil 表示不支持
@@ -47,23 +49,31 @@ func newLookupManager(name string, cfg func() *Config) *lookupManager {
 	return m
 }
 func (m *lookupManager) register(b *lookupBackend) {
-	b.cache = newResultCache(m.name, &m.cacheEnabled, m.cfg)
+	b.cache = m.newCache(m.policy)
 	m.backend.Store(b)
 }
 
 // clear 只切换本类命名空间，不调用共享 CustomCache.Clear。
-func (m *lookupManager) clear() {
+func (m *lookupManager) clear(policy *cachePolicy) {
 	for {
 		old := m.backend.Load()
 		if old == nil {
 			return
 		}
 		next := *old
-		next.cache = newResultCache(m.name, &m.cacheEnabled, m.cfg)
+		next.cache = m.newCache(policy)
 		if m.backend.CompareAndSwap(old, &next) {
 			return
 		}
 	}
+}
+
+// newCache 按代次创建缓存：policy 非 nil 时冻结该策略（Isolated），否则走动态配置（Legacy）。
+func (m *lookupManager) newCache(policy *cachePolicy) *resultCache {
+	if policy != nil {
+		return newFrozenResultCache(m.name, &m.cacheEnabled, policy)
+	}
+	return newResultCache(m.name, &m.cacheEnabled, m.cfg)
 }
 
 // lookupResultKey 按后端快照隔离本次调用的批查结果；空字符串也代表已查过。

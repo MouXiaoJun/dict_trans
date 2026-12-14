@@ -103,20 +103,31 @@ func (dm *DictManager) EnableDictTableTwoCache(enabled bool) {
 
 // ClearDBCache 使 `db:` 结果缓存失效（切换本管理层级的缓存代次）。
 // Legacy：等价包级 ClearDBCache（影响所有 Legacy 实例）；Isolated：仅本实例。
-func (dm *DictManager) ClearDBCache() { dm.lookups[lookupDB].clear() }
+func (dm *DictManager) ClearDBCache() { dm.lookups[lookupDB].clear(dm.currentPolicy()) }
 
 // ClearDictTableCache 使 `dictTable:` 结果缓存失效。作用域同上。
-func (dm *DictManager) ClearDictTableCache() { dm.lookups[lookupDictTable].clear() }
+func (dm *DictManager) ClearDictTableCache() { dm.lookups[lookupDictTable].clear(dm.currentPolicy()) }
 
 // ClearDictTableTwoCache 使 `dictTableTwo:` 结果缓存失效。作用域同上。
-func (dm *DictManager) ClearDictTableTwoCache() { dm.lookups[lookupDictTableTwo].clear() }
+func (dm *DictManager) ClearDictTableTwoCache() {
+	dm.lookups[lookupDictTableTwo].clear(dm.currentPolicy())
+}
 
-// clearAllResultCaches 在 Isolated 配置变更后做保守失效：三类缓存全部换代次。
-// 不做"配置字段比较"（CustomCache 接口值不一定可比较），代价是一次小对象重建。
-func (dm *DictManager) clearAllResultCaches() {
+// currentPolicy 返回本实例当前代次应使用的缓存策略：
+// Isolated 冻结当前配置快照（此后不再读配置），Legacy 保持动态读取（返回 nil）。
+func (dm *DictManager) currentPolicy() *cachePolicy {
+	if !dm.ready() || dm.rt.mode == modeLegacy {
+		return nil
+	}
+	return policyOf(dm.config().Cache)
+}
+
+// rotateResultCaches 用给定配置快照换代次：三类缓存全部换成冻结策略的新代次。
+func (dm *DictManager) rotateResultCaches(cfg *Config) {
+	policy := policyOf(cfg.Cache)
 	for _, m := range dm.lookups {
 		if m != nil {
-			m.clear()
+			m.clear(policy)
 		}
 	}
 }

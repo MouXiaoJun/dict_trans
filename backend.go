@@ -59,7 +59,7 @@ func RegisterDBTranslator(translator DBTranslator) {
 func EnableDBCache(enabled bool) { defaultDBTranslatorManager.cacheEnabled.Store(enabled) }
 
 // ClearDBCache 使本类结果缓存失效，不清空共享 CustomCache；外部旧条目按其 TTL 回收。
-func ClearDBCache() { defaultDBTranslatorManager.clear() }
+func ClearDBCache() { defaultDBTranslatorManager.clear(nil) }
 func createDBTranslator(table, keyField, valueField string) Translator {
 	return newLookupTranslator(defaultDBTranslatorManager, table, keyField, valueField)
 }
@@ -69,10 +69,11 @@ func (dm *DictManager) createDBTranslator(table, keyField, valueField string) Tr
 	return newLookupTranslator(dm.lookups[lookupDB], table, keyField, valueField)
 }
 
-// enumTranslator 返回本实例的枚举解析器（Legacy → 全局单例）。
+// enumTranslator 返回本实例的枚举解析器（构造期已显式绑定：Legacy → 全局单例，Isolated → 本实例）。
+// 为 nil 说明不变量被破坏（零值实例），直接 panic，不回落全局。
 func (dm *DictManager) enumTranslator() *EnumTranslator {
-	if dm.enums == nil {
-		return defaultEnumTranslator
+	if dm == nil || dm.enums == nil {
+		panic("dict: manager enum translator is nil (manager not initialized)")
 	}
 	return dm.enums
 }
@@ -107,7 +108,7 @@ func RegisterDictTableTranslator(translator DictTableTranslator) {
 func EnableDictTableCache(enabled bool) { defaultDictTableManager.cacheEnabled.Store(enabled) }
 
 // ClearDictTableCache 使本类结果缓存失效，不清空共享 CustomCache；外部旧条目按其 TTL 回收。
-func ClearDictTableCache() { defaultDictTableManager.clear() }
+func ClearDictTableCache() { defaultDictTableManager.clear(nil) }
 func createDictTableTranslator(dictType string) Translator {
 	return newLookupTranslator(defaultDictTableManager, dictType)
 }
@@ -121,7 +122,7 @@ func RegisterDictTableTwoTranslator(translator DictTableTwoTranslator) {
 func EnableDictTableTwoCache(enabled bool) { defaultDictTableTwoManager.cacheEnabled.Store(enabled) }
 
 // ClearDictTableTwoCache 使本类结果缓存失效，不清空共享 CustomCache；外部旧条目按其 TTL 回收。
-func ClearDictTableTwoCache() { defaultDictTableTwoManager.clear() }
+func ClearDictTableTwoCache() { defaultDictTableTwoManager.clear(nil) }
 func createDictTableTwoTranslator(dictTypeCode string) Translator {
 	return newLookupTranslator(defaultDictTableTwoManager, dictTypeCode)
 }

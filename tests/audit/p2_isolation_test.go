@@ -172,14 +172,19 @@ func TestP2BackendAndCacheIsolation(t *testing.T) {
 		t.Fatal("A 清理后应回源")
 	}
 
-	// 包级注册不影响 Isolated
+	// 包级注册不影响 Isolated：必须用**新对象**断言，并先清实例缓存强制回源
 	global := newCtl(map[string]map[string]string{"p2_sex": {"1": "全局"}})
 	dict.RegisterDictTableTranslator(global)
-	if err := a.Translate(&row{Sex: "1"}); err != nil {
+	a.ClearDictTableCache()
+	fresh := &row{Sex: "1"}
+	if err := a.Translate(fresh); err != nil {
 		t.Fatal(err)
 	}
-	if ra.SexName == "全局" {
-		t.Fatal("包级 RegisterDictTableTranslator 不应影响 Isolated")
+	if fresh.SexName != "男(1)" {
+		t.Fatalf("包级注册不应影响 Isolated，实际 %q", fresh.SexName)
+	}
+	if global.queries() != 0 {
+		t.Fatalf("Isolated 不应访问包级后端，实际查询 %d 次", global.queries())
 	}
 }
 
