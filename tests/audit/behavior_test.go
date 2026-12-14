@@ -12,8 +12,10 @@ package audit
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	dict "github.com/MouXiaoJun/dict_trans"
 )
@@ -447,22 +449,9 @@ func (customStrategy) Translate(ctx *dict.TranslateContext) error {
 
 // D5 回归：命名默认策略路径上，Parallel 选项必须真正生效（与普通路径一致）。
 func TestDefaultStrategyHonorsParallelOption(t *testing.T) {
-	var inFlight, peak int64
+	probe := newAuditProbe(2) // 2 个并发会合即放行：确定性观测，不依赖机器核数/调度
 	f := dict.NewFramework(nil)
-	f.RegisterTranslator("audit_d5_parallel", dict.TranslatorFunc(func(any, string, string) (string, error) {
-		cur := atomic.AddInt64(&inFlight, 1)
-		for {
-			old := atomic.LoadInt64(&peak)
-			if cur <= old || atomic.CompareAndSwapInt64(&peak, old, cur) {
-				break
-			}
-		}
-		for i := 0; i < 20000; i++ { // 拉长窗口，让并发可见
-			_ = i
-		}
-		atomic.AddInt64(&inFlight, -1)
-		return "ok", nil
-	}))
+	f.RegisterTranslator("audit_d5_parallel", probe.translator())
 	f.Strategies.SetDefaultStrategy(&dict.DefaultTranslateStrategy{})
 
 	type row struct {
@@ -473,12 +462,10 @@ func TestDefaultStrategyHonorsParallelOption(t *testing.T) {
 	for i := range items {
 		items[i].Code = "x"
 	}
-	t.Cleanup(func() { atomic.StoreInt64(&peak, 0) })
-
 	if err := f.Translate(&items, &dict.TranslateOptions{Strategy: "named", Parallel: true}); err != nil {
 		t.Fatal(err)
 	}
-	if got := atomic.LoadInt64(&peak); got < 2 {
+	if got := probe.peak(); got < 2 {
 		t.Fatalf("命名默认策略路径未应用 Parallel：并发峰值 = %d", got)
 	}
 	if items[0].CodeName != "ok" {
@@ -513,3 +500,40 @@ func TestDefaultStrategyHonorsSkipCacheOption(t *testing.T) {
 		t.Fatalf("翻译结果: %q", r.SexName)
 	}
 }
+
+// auditProbe 用栅栏会合**确定性**观测并发度（忙等写法在少核 CI 上会偶发观测不到并发）。
+type auditProbe struct {
+	want    int64
+	arrived int64
+	once    sync.Once
+	gate    chan struct{}
+	inF     int64
+	peakV   int64
+}
+
+func newAuditProbe(want int) *auditProbe {
+	return &auditProbe{want: int64(want), gate: make(chan struct{})}
+}
+
+func (p *auditProbe) translator() dict.Translator {
+	return dict.TranslatorFunc(func(any, string, string) (string, error) {
+		cur := atomic.AddInt64(&p.inF, 1)
+		for {
+			old := atomic.LoadInt64(&p.peakV)
+			if cur <= old || atomic.CompareAndSwapInt64(&p.peakV, old, cur) {
+				break
+			}
+		}
+		if atomic.AddInt64(&p.arrived, 1) >= p.want {
+			p.once.Do(func() { close(p.gate) })
+		}
+		select {
+		case <-p.gate:
+		case <-time.After(2 * time.Second):
+		}
+		atomic.AddInt64(&p.inF, -1)
+		return "ok", nil
+	})
+}
+
+func (p *auditProbe) peak() int64 { return atomic.LoadInt64(&p.peakV) }
