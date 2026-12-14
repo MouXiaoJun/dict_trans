@@ -220,3 +220,46 @@ func anotherHidden() {}
 		t.Fatalf("非公开变更不应出现在基线里:\n%s", d)
 	}
 }
+
+// 别名的**目标身份**必须可区分：type Alias = A 与 type Alias = B 即使底层相同也不同。
+func TestDetectsAliasTargetIdentity(t *testing.T) {
+	before := surfaceOf(t, map[string]string{"a.go": `package p
+
+type A int
+type B int
+
+type Alias = A
+`})
+	after := surfaceOf(t, map[string]string{"a.go": `package p
+
+type A int
+type B int
+
+type Alias = B
+`})
+	if d := diffOf(before, after); d == "" {
+		t.Fatalf("别名目标 A → B（底层相同）未被检出: %v", before)
+	}
+	if !strings.Contains(joined(before), "type Alias = A") || !strings.Contains(joined(after), "type Alias = B") {
+		t.Fatalf("别名应输出目标身份而非底层类型: before=%v after=%v", before, after)
+	}
+}
+
+// 别名指向结构体时，同样输出目标身份而不是展开的底层结构。
+func TestAliasTargetKeepsNamedIdentity(t *testing.T) {
+	lines := surfaceOf(t, map[string]string{"a.go": `package p
+
+type Shape struct {
+	W int
+}
+
+type Alias = Shape
+`})
+	got := joined(lines)
+	if !strings.Contains(got, "type Alias = Shape") {
+		t.Fatalf("别名应输出目标名 Shape: %v", lines)
+	}
+	if !strings.Contains(got, "type Shape struct { W int }") {
+		t.Fatalf("目标类型本身仍应输出其结构: %v", lines)
+	}
+}

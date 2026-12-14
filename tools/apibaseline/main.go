@@ -12,6 +12,10 @@
 //
 // 类型身份用**包路径**限定（如 *database/sql.DB），避免不同包的同名类型被混为一谈。
 //
+// 关于别名：go/types 的 (*TypeName).IsAlias 自 Go 1.9 起可用；types.Alias 节点是 Go 1.22
+// 才引入的（1.23 起默认启用）。因此这里用 IsAlias 判定别名，再借 AST 取右值类型，
+// 从而输出 "type Alias = A" 的**目标身份**（而不是底层类型），A/B 底层相同也能区分。
+//
 // 用法：
 //
 //	go run ./tools/apibaseline -dir . > /tmp/api.txt
@@ -67,19 +71,41 @@ func surface(dir string) ([]string, error) {
 		}
 		files = append(files, f)
 	}
+	info := &types.Info{
+		Defs:  map[*ast.Ident]types.Object{},
+		Types: map[ast.Expr]types.TypeAndValue{},
+	}
 	conf := types.Config{
 		Importer: importer.ForCompiler(fset, "source", nil),
 		Error:    func(err error) { fmt.Fprintln(os.Stderr, "typecheck:", err) },
 	}
-	pkg, err := conf.Check(bp.ImportPath, fset, files, nil)
+	pkg, err := conf.Check(bp.ImportPath, fset, files, info)
 	if err != nil {
 		return nil, err
 	}
-	return describe(pkg), nil
+	// 别名的右值类型：IsAlias 能判定"是别名"，但目标身份要从 AST+Info 取。
+	aliasRHS := map[*types.TypeName]types.Type{}
+	for _, f := range files {
+		ast.Inspect(f, func(n ast.Node) bool {
+			ts, ok := n.(*ast.TypeSpec)
+			if !ok || !ts.Assign.IsValid() { // 只看 "type X = Y"
+				return true
+			}
+			obj, ok := info.Defs[ts.Name].(*types.TypeName)
+			if !ok {
+				return true
+			}
+			if tv, ok := info.Types[ts.Type]; ok {
+				aliasRHS[obj] = tv.Type
+			}
+			return true
+		})
+	}
+	return describe(pkg, aliasRHS), nil
 }
 
 // describe 把类型检查结果转成排序后的描述行。
-func describe(pkg *types.Package) []string {
+func describe(pkg *types.Package, aliasRHS map[*types.TypeName]types.Type) []string {
 	q := qualifier(pkg)
 	seen := map[string]bool{}
 	var out []string
@@ -105,19 +131,21 @@ func describe(pkg *types.Package) []string {
 		case *types.Func:
 			add("func %s%s", o.Name(), signature(o.Type().(*types.Signature), q, true))
 		case *types.TypeName:
-			describeType(o, q, add)
+			describeType(o, aliasRHS, q, add)
 		}
 	}
 	sort.Strings(out)
 	return out
 }
 
-func describeType(o *types.TypeName, q types.Qualifier, add func(string, ...any)) {
-	if isAlias(o) {
-		// 别名与定义类型必须可区分：输出 "type A = <底层>"。
-		// 别名节点的 RHS 名称不可在 Go 1.21 API 上取得，这里退到底层类型，
-		// 仍足以区分 "type A = int" 与 "type A int"。
-		add("type %s = %s", o.Name(), types.TypeString(o.Type().Underlying(), q))
+func describeType(o *types.TypeName, aliasRHS map[*types.TypeName]types.Type, q types.Qualifier, add func(string, ...any)) {
+	if o.IsAlias() {
+		// 输出别名**目标身份**：type A = X 与 type A = Y 即使底层相同也必须可区分。
+		target := aliasRHS[o]
+		if target == nil { // Info 缺失时退回别名自身类型（不会更差）
+			target = o.Type()
+		}
+		add("type %s = %s", o.Name(), types.TypeString(target, q))
 		return
 	}
 	named := o.Type().(*types.Named)
@@ -150,18 +178,6 @@ func describeType(o *types.TypeName, q types.Qualifier, add func(string, ...any)
 		add("type %s %s", o.Name(), types.TypeString(named.Underlying(), q))
 	}
 	describeMembers(o, named, q, add)
-}
-
-// isAlias 判断类型声明是否为别名（type A = X）。
-//
-// 兼容性：Go 1.22+ 提供 TypeName.IsAlias()/types.Alias，但本工具的 go.mod 是 1.21，
-// 因此用运行时类型名判断别名节点，并对 1.21（别名解析为 RHS 类型）退回结构判断。
-func isAlias(o *types.TypeName) bool {
-	if fmt.Sprintf("%T", o.Type()) == "*types.Alias" {
-		return true
-	}
-	named, ok := o.Type().(*types.Named)
-	return !ok || named.Obj() != o
 }
 
 // describeMembers 输出方法集：值接收者与指针接收者分别标注，
