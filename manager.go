@@ -99,6 +99,7 @@ type walk struct {
 	collect    map[*lookupTranslator][]string
 	prefetched map[lookupResultKey]string // 预取结束后只读，可供并行回填共享
 	skipCache  bool                       // TranslateWithOptions(SkipCache)：本次调用绕过结果缓存
+	state      *runtimeState              // Isolated：本次调用固定的那一代（后端 + 缓存策略）
 	mu         *sync.Mutex                // 并行批量时多个 worker 共享一份 walk，用它保护 visited 集；顺序翻译为 nil
 	small      [4]visitKey                // 前几个指针目标放栈上，常见 DTO 不碰堆
 	n          int

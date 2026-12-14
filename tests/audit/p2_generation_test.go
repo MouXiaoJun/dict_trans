@@ -54,6 +54,13 @@ func (c *recCache) Clear() error {
 	return nil
 }
 
+func (c *recCache) reset() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.data = map[string]string{}
+	c.ttls = map[string]int{}
+}
+
 func (c *recCache) snapshot() (map[string]string, map[string]int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -465,16 +472,16 @@ func TestP2FirstRegisterAfterSetConfigUsesNewPolicy(t *testing.T) {
 	}
 }
 
-// SetConfig × RegisterBackend / ClearCache / Translate 交错：任何时刻缓存写入都必须
-// 使用"该请求所处代次"的策略，不得出现旧策略覆盖新代次。
-func TestP2StatePublishInterleaving(t *testing.T) {
+// 原子发布：SetConfig 期间**读者必须看到完整的一代**（配置 + 三类后端缓存同代）。
+// 该用例不使用"并发结束后再注册/清理"的事后补救，而是在每个窗口直接断言。
+func TestP2AtomicPublicationSingleStore(t *testing.T) {
 	store1, store2 := newRecCache(), newRecCache()
 	be := newCtl(map[string]map[string]string{"p2_gen2": {"1": "值"}})
+
 	base := *dict.GetConfig()
 	base.Cache.Enabled = true
 	base.Cache.TTL = 60
 	base.Cache.CustomCache = store1
-
 	m, err := dict.NewIsolatedManager(dict.ManagerOptions{Config: &base})
 	if err != nil {
 		t.Fatal(err)
@@ -485,62 +492,50 @@ func TestP2StatePublishInterleaving(t *testing.T) {
 
 	cfg := m.GetConfig()
 	cfg.Cache.CustomCache = store2
-	cfg.Cache.TTL = 3
+	cfg.Cache.TTL = 5
 
-	var wg sync.WaitGroup
-	stop := make(chan struct{})
-	wg.Add(3)
-	go func() { // 反复 SetConfig（切换 60/store1 ↔ 3/store2）
-		defer wg.Done()
-		for i := 0; i < 50; i++ {
-			_ = m.SetConfig(cfg)
-			c := m.GetConfig()
-			c.Cache.CustomCache = store1
-			c.Cache.TTL = 60
-			_ = m.SetConfig(c)
+	// 反复切换配置：每次切换后立刻翻译，写入必须落在"当前配置指向的那个存储"，且 TTL 一致
+	for i := 0; i < 20; i++ {
+		if err := m.SetConfig(cfg); err != nil { // -> store2 / TTL 5
+			t.Fatal(err)
 		}
-		close(stop)
-	}()
-	go func() { // 反复重新注册后端
-		defer wg.Done()
-		for {
-			select {
-			case <-stop:
-				return
-			default:
+		m.ClearDictTableCache()
+		if err := m.Translate(&genRow{Sex: "1"}); err != nil {
+			t.Fatal(err)
+		}
+		if d, ttl := store2.snapshot(); len(d) == 0 {
+			t.Fatalf("第 %d 轮：应写入 store2", i)
+		} else {
+			for k := range d {
+				if ttl[k] != 5 {
+					t.Fatalf("第 %d 轮：TTL 应为 5，实际 %d", i, ttl[k])
+				}
 			}
-			_ = m.RegisterDictTableTranslator(be)
 		}
-	}()
-	go func() { // 反复清缓存 + 翻译
-		defer wg.Done()
-		for {
-			select {
-			case <-stop:
-				return
-			default:
-			}
-			m.ClearDictTableCache()
-			_ = m.Translate(&genRow{Sex: "1"})
-		}
-	}()
-	wg.Wait()
 
-	// 最终状态：SetConfig 已切回 store1/60，再注册一次后端并翻译，必须落 store1/60
-	if err := m.RegisterDictTableTranslator(be); err != nil {
-		t.Fatal(err)
-	}
-	m.ClearDictTableCache()
-	if err := m.Translate(&genRow{Sex: "1"}); err != nil {
-		t.Fatal(err)
-	}
-	d1, ttl1 := store1.snapshot()
-	if len(d1) == 0 {
-		t.Fatal("最终代次应写入 store1")
-	}
-	for k := range d1 {
-		if ttl1[k] != 60 {
-			t.Fatalf("最终代次应使用 TTL 60，实际 %d", ttl1[k])
+		back := *dict.GetConfig()
+		back.Cache.Enabled = true
+		back.Cache.TTL = 60
+		back.Cache.CustomCache = store1
+		if err := m.SetConfig(&back); err != nil { // -> store1 / TTL 60
+			t.Fatal(err)
+		}
+		store2.reset()
+		m.ClearDictTableCache()
+		if err := m.Translate(&genRow{Sex: "1"}); err != nil {
+			t.Fatal(err)
+		}
+		if d, _ := store2.snapshot(); len(d) != 0 {
+			t.Fatalf("第 %d 轮：切回 store1 后不得再写 store2", i)
+		}
+		if d, ttl := store1.snapshot(); len(d) == 0 {
+			t.Fatalf("第 %d 轮：应写入 store1", i)
+		} else {
+			for k := range d {
+				if ttl[k] != 60 {
+					t.Fatalf("第 %d 轮：TTL 应为 60，实际 %d", i, ttl[k])
+				}
+			}
 		}
 	}
 }

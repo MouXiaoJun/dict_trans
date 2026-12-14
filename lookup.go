@@ -84,7 +84,11 @@ type lookupResultKey struct {
 }
 
 func (m *lookupManager) lookup(ctx context.Context, group string, parts []string, key string, results map[lookupResultKey]string) (string, error) {
-	b := m.backend.Load()
+	return m.lookupWith(ctx, m.backend.Load(), group, parts, key, results)
+}
+
+// lookupWith 用指定后端快照查询（Isolated 传入本次调用所选代次的后端）。
+func (m *lookupManager) lookupWith(ctx context.Context, b *lookupBackend, group string, parts []string, key string, results map[lookupResultKey]string) (string, error) {
 	if b == nil {
 		return "", fmt.Errorf("%s translator not registered", m.name)
 	}
@@ -106,7 +110,10 @@ func (m *lookupManager) lookup(ctx context.Context, group string, parts []string
 // lookupDirect 走一次真实后端查询，完全不读也不写结果缓存（TranslateWithOptions(SkipCache)）。
 // results 只用于同一次调用内的去重，不跨调用保留。
 func (m *lookupManager) lookupDirect(ctx context.Context, parts []string, key string, results map[lookupResultKey]string) (string, error) {
-	b := m.backend.Load()
+	return m.lookupDirectWith(ctx, m.backend.Load(), parts, key, results)
+}
+
+func (m *lookupManager) lookupDirectWith(ctx context.Context, b *lookupBackend, parts []string, key string, results map[lookupResultKey]string) (string, error) {
 	if b == nil {
 		return "", fmt.Errorf("%s translator not registered", m.name)
 	}
@@ -128,7 +135,10 @@ func (m *lookupManager) lookupDirect(ctx context.Context, parts []string, key st
 // prefetch 批量预热：只查未命中缓存的 key；后端不支持批量则什么都不做（后续按单 key 走）。
 // skipCache=true 时只填本次调用的 results，不读也不写结果缓存。
 func (m *lookupManager) prefetch(ctx context.Context, group string, parts []string, keys []string, results map[lookupResultKey]string, skipCache bool) error {
-	b := m.backend.Load()
+	return m.prefetchWith(ctx, m.backend.Load(), group, parts, keys, results, skipCache)
+}
+
+func (m *lookupManager) prefetchWith(ctx context.Context, b *lookupBackend, group string, parts []string, keys []string, results map[lookupResultKey]string, skipCache bool) error {
 	if b == nil || b.many == nil {
 		return nil
 	}
@@ -170,7 +180,10 @@ func (m *lookupManager) prefetch(ctx context.Context, group string, parts []stri
 
 // preload 预加载整个分组
 func (m *lookupManager) preload(ctx context.Context, parts []string) (map[string]string, error) {
-	b := m.backend.Load()
+	return m.preloadWith(ctx, m.backend.Load(), parts)
+}
+
+func (m *lookupManager) preloadWith(ctx context.Context, b *lookupBackend, parts []string) (map[string]string, error) {
 	if b == nil || b.load == nil {
 		return nil, fmt.Errorf("%s translator does not support preload (implement DictTableLoader)", m.name)
 	}
@@ -191,16 +204,37 @@ func (m *lookupManager) preload(ctx context.Context, parts []string) (map[string
 
 type lookupTranslator struct {
 	mgr   *lookupManager
-	parts []string // dictTable：[dictType]；db：[table, keyField, valueField]
-	group string   // cacheGroup(parts)，预先算好
+	kind  lookupKind   // 属于哪类后端（Isolated 时用于从快照取后端）
+	owner *DictManager // nil 表示 Legacy（动态读 lookupManager 的当前后端）
+	parts []string     // dictTable：[dictType]；db：[table, keyField, valueField]
+	group string       // cacheGroup(parts)，预先算好
 }
 
 func newLookupTranslator(mgr *lookupManager, parts ...string) *lookupTranslator {
 	return &lookupTranslator{mgr: mgr, parts: parts, group: cacheGroup(parts)}
 }
+
+// newOwnedLookupTranslator 绑定所属实例：Isolated 的执行路径从该实例的快照取后端。
+func newOwnedLookupTranslator(owner *DictManager, kind lookupKind, parts ...string) *lookupTranslator {
+	return &lookupTranslator{
+		mgr:   owner.lookups[kind],
+		kind:  kind,
+		owner: owner,
+		parts: parts,
+		group: cacheGroup(parts),
+	}
+}
+
+// backend 解析本次要用的后端：Isolated 用快照（st 非 nil 时），Legacy 用 lookupManager 当前值。
+func (t *lookupTranslator) backend(st *runtimeState) *lookupBackend {
+	if st != nil {
+		return st.backends[t.kind]
+	}
+	return t.mgr.backend.Load()
+}
 func (t *lookupTranslator) Translate(value any, fieldName string, tagValue string) (string, error) {
 	return t.TranslateContext(context.Background(), value, fieldName, tagValue)
 }
 func (t *lookupTranslator) TranslateContext(ctx context.Context, value any, _ string, _ string) (string, error) {
-	return t.mgr.lookup(ctx, t.group, t.parts, fmt.Sprintf("%v", value), nil)
+	return t.mgr.lookupWith(ctx, t.backend(nil), t.group, t.parts, fmt.Sprintf("%v", value), nil)
 }

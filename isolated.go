@@ -58,7 +58,7 @@ func (dm *DictManager) SetConfig(config *Config) error {
 		// 临界区内不执行数据库查询 / 缓存接口 / 用户回调。
 		dm.stateMu.Lock()
 		defer dm.stateMu.Unlock()
-		dm.publishStateLocked(cloneConfig(config))
+		dm.publishStateLocked(cloneConfig(config), dm.rebuildCachesLocked)
 		return nil
 	}
 	// Legacy：与包级 SetConfig 等价（但先校验+复制）。包级 SetConfig 保持历史契约不变。

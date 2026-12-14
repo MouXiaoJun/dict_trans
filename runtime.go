@@ -26,9 +26,10 @@ type managerRuntime struct {
 // 读路径无锁，只能看到完整的某一代。旧请求持有旧的 backend 快照（内含旧策略），
 // 因此绝不写入新代次。
 type runtimeState struct {
-	epoch  uint64
-	cfg    *Config
-	policy *cachePolicy
+	epoch    uint64
+	cfg      *Config
+	policy   *cachePolicy
+	backends [lookupKindCount]*lookupBackend // 三类后端 + 各自冻结的缓存代次
 }
 
 // ready 判断 Manager 是否已通过构造入口创建（零值返回 false）。

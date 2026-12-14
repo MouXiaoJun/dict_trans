@@ -64,9 +64,10 @@ func createDBTranslator(table, keyField, valueField string) Translator {
 	return newLookupTranslator(defaultDBTranslatorManager, table, keyField, valueField)
 }
 
-// 实例绑定的构造：Isolated 用自己的后端管理器，Legacy 用默认单例（等价旧行为）。
+// 实例绑定的构造：翻译器记录所属实例与后端类别，执行时从"本次调用的那一代快照"取后端。
+// Legacy 实例的 snapshot 为 nil，因此仍动态读取后端（历史语义）。
 func (dm *DictManager) createDBTranslator(table, keyField, valueField string) Translator {
-	return newLookupTranslator(dm.lookups[lookupDB], table, keyField, valueField)
+	return newOwnedLookupTranslator(dm, lookupDB, table, keyField, valueField)
 }
 
 // enumTranslator 返回本实例的枚举解析器（构造期已显式绑定：Legacy → 全局单例，Isolated → 本实例）。
@@ -128,9 +129,9 @@ func createDictTableTwoTranslator(dictTypeCode string) Translator {
 }
 
 func (dm *DictManager) createDictTableTranslator(dictType string) Translator {
-	return newLookupTranslator(dm.lookups[lookupDictTable], dictType)
+	return newOwnedLookupTranslator(dm, lookupDictTable, dictType)
 }
 
 func (dm *DictManager) createDictTableTwoTranslator(dictTypeCode string) Translator {
-	return newLookupTranslator(dm.lookups[lookupDictTableTwo], dictTypeCode)
+	return newOwnedLookupTranslator(dm, lookupDictTableTwo, dictTypeCode)
 }

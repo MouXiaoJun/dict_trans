@@ -111,6 +111,18 @@ func (dm *DictManager) ClearDictTableCache() { dm.clearBackend(lookupDictTable) 
 // ClearDictTableTwoCache 使 `dictTableTwo:` 结果缓存失效。作用域同上。
 func (dm *DictManager) ClearDictTableTwoCache() { dm.clearBackend(lookupDictTableTwo) }
 
+// snapshot 返回本次调用固定使用的运行时快照：Isolated 返回当前代，Legacy 返回 nil（动态读取）。
+func (dm *DictManager) snapshot() *runtimeState {
+	if !dm.ready() || dm.rt.mode != modeIsolated {
+		return nil
+	}
+	st := dm.state.Load()
+	if st == nil {
+		panic("dict: isolated manager runtime state is nil (invariant violated)")
+	}
+	return st
+}
+
 // currentPolicy 返回本实例当前代的缓存策略（Legacy 返回 nil，表示保持动态读取）。
 func (dm *DictManager) currentPolicy() *cachePolicy {
 	if !dm.ready() || dm.rt.mode == modeLegacy {
@@ -123,30 +135,40 @@ func (dm *DictManager) currentPolicy() *cachePolicy {
 	return st.policy
 }
 
-// publishStateLocked 在 stateMu 下发布新的一代状态，并用**同一代**策略轮换三类缓存代次。
-// 调用方必须持有 stateMu。该函数不执行数据库查询 / 缓存接口 / 用户回调。
-func (dm *DictManager) publishStateLocked(cfg *Config) {
+// publishStateLocked 构建**完整下一代状态**（配置 + 策略 + 三类后端快照）并一次原子发布。
+//
+// mutate 在旧代基础上修改；返回后所有条目一次性上线：读者要么看到旧代、要么看到新代，
+// 不存在"新配置 + 旧后端缓存"的混合代次。调用方必须持有 stateMu。
+// 该函数只做指针替换与对象创建，不执行数据库查询 / 缓存接口 / 用户回调。
+func (dm *DictManager) publishStateLocked(cfg *Config, mutate func(*runtimeState)) {
 	prev := dm.state.Load()
-	epoch := uint64(1)
+	next := &runtimeState{epoch: 1}
 	if prev != nil {
-		epoch = prev.epoch + 1
+		next.epoch = prev.epoch + 1
+		next.backends = prev.backends
+		next.cfg = prev.cfg
+		next.policy = prev.policy
 	}
-	policy := policyOf(cfg.Cache)
-	dm.state.Store(&runtimeState{epoch: epoch, cfg: cfg, policy: policy})
-	for _, m := range dm.lookups {
-		if m != nil {
-			m.clear(policy)
-		}
+	if cfg != nil {
+		next.cfg = cfg
+		next.policy = policyOf(cfg.Cache)
 	}
+	if mutate != nil {
+		mutate(next)
+	}
+	dm.state.Store(next)
 }
 
-// invalidateResultCachesLocked 只轮换缓存代次（配置不变），策略取自当前代。
-func (dm *DictManager) invalidateResultCachesLocked() {
-	policy := dm.currentPolicy()
-	for _, m := range dm.lookups {
-		if m != nil {
-			m.clear(policy)
+// rebuildCachesLocked 用给定策略为三类后端重建缓存代次（只改缓存，不动后端函数）。
+func (dm *DictManager) rebuildCachesLocked(next *runtimeState) {
+	for i := 0; i < int(lookupKindCount); i++ {
+		b := next.backends[i]
+		if b == nil {
+			continue
 		}
+		clone := *b
+		clone.cache = newFrozenResultCache(dm.lookups[i].name, &dm.lookups[i].cacheEnabled, next.policy)
+		next.backends[i] = &clone
 	}
 }
 
@@ -158,22 +180,54 @@ func (dm *DictManager) invalidateResultCaches() {
 	}
 	dm.stateMu.Lock()
 	defer dm.stateMu.Unlock()
-	dm.invalidateResultCachesLocked()
+	dm.publishStateLocked(nil, dm.rebuildCachesLocked)
 }
 
-// registerBackend 在 stateMu 下发布后端快照：策略始终取自**当前代**，
-// 因此 SetConfig 之后重新注册后端不会退回初始策略。
+// registerBackend 在 stateMu 下把后端并入下一代状态并发布（策略取自当前代）。
 func (dm *DictManager) registerBackend(kind lookupKind, b *lookupBackend) {
 	dm.stateMu.Lock()
 	defer dm.stateMu.Unlock()
-	dm.lookups[kind].register(b, dm.currentPolicy())
+	if dm.rt.mode == modeLegacy {
+		// Legacy：等价包级注册（进程级共享后端，动态策略）
+		dm.lookups[kind].register(b, nil)
+		return
+	}
+	dm.publishStateLocked(nil, func(next *runtimeState) {
+		clone := *b
+		clone.cache = newFrozenResultCache(dm.lookups[kind].name, &dm.lookups[kind].cacheEnabled, next.policy)
+		next.backends[kind] = &clone
+	})
 }
 
-// clearBackend 在 stateMu 下轮换单个后端的缓存代次（与 SetConfig / 注册串行）。
+// preloadDictTable 用本次快照的字典表后端做全量加载（Isolated 走 state，Legacy 走 lookupManager）。
+func (dm *DictManager) preloadDictTable(ctx context.Context, dictType string) (map[string]string, error) {
+	st := dm.snapshot()
+	var b *lookupBackend
+	if st != nil {
+		b = st.backends[lookupDictTable]
+	} else {
+		b = dm.lookups[lookupDictTable].backend.Load()
+	}
+	return dm.lookups[lookupDictTable].preloadWith(ctx, b, []string{dictType})
+}
+
+// clearBackend 在 stateMu 下轮换单个后端的缓存代次（同样一次 Store）。
 func (dm *DictManager) clearBackend(kind lookupKind) {
 	dm.stateMu.Lock()
 	defer dm.stateMu.Unlock()
-	dm.lookups[kind].clear(dm.currentPolicy())
+	if dm.rt.mode == modeLegacy {
+		dm.lookups[kind].clear(nil)
+		return
+	}
+	dm.publishStateLocked(nil, func(next *runtimeState) {
+		b := next.backends[kind]
+		if b == nil {
+			return
+		}
+		clone := *b
+		clone.cache = newFrozenResultCache(dm.lookups[kind].name, &dm.lookups[kind].cacheEnabled, next.policy)
+		next.backends[kind] = &clone
+	})
 }
 
 func errUninitialized() error {

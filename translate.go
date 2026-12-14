@@ -30,6 +30,8 @@ func (dm *DictManager) TranslateWith(v any, opts ...Option) error {
 		o = buildOpts(opts) // 只有真传了选项才有一次堆分配，Translate(v) 零开销
 	}
 
+	o.snap = dm.snapshot() // 整次调用固定一代（Isolated）；Legacy 为 nil
+
 	// 尝试解包包装类型
 	if unwrapped, ok := dm.tryUnwrap(v); ok {
 		v = unwrapped
@@ -47,7 +49,7 @@ func (dm *DictManager) TranslateWith(v any, opts ...Option) error {
 	if rv.Kind() != reflect.Struct {
 		return ErrNotStruct
 	}
-	return dm.translateStructV(rv, &walk{ctx: o.ctx, skipCache: o.skipCache}, false)
+	return dm.translateStructV(rv, &walk{ctx: o.ctx, skipCache: o.skipCache, state: o.snap}, false)
 }
 
 // translateSliceOpts 顶层切片：预取 → 并行 / 顺序
@@ -56,16 +58,16 @@ func (dm *DictManager) translateSliceOpts(sliceValue reflect.Value, o *translate
 		return err
 	}
 	if o.parallel && sliceValue.Len() >= 10 {
-		return dm.batchTranslateParallel(sliceValue, o.ctx, o.prefetched, o.workers, o.skipCache)
+		return dm.batchTranslateParallel(sliceValue, o.ctx, o.prefetched, o.workers, o.skipCache, o.snap)
 	}
-	return dm.translateSlice(sliceValue, o.ctx, o.prefetched, o.skipCache)
+	return dm.translateSlice(sliceValue, o.ctx, o.prefetched, o.skipCache, o.snap)
 }
 
 // translateSlice 翻译顶层切片：整个切片共享一份 visited。
 // 顶层元素本身不记 visited（平铺 []*Row 零开销），只记从元素内部经指针到达的目标，
 // 所以父子链 / 树形数据里被多个元素共享的子图只走一次，总体 O(n) 而不是 O(n²)。
-func (dm *DictManager) translateSlice(sliceValue reflect.Value, ctx context.Context, prefetched map[lookupResultKey]string, skipCache bool) error {
-	w := &walk{ctx: ctx, prefetched: prefetched, skipCache: skipCache}
+func (dm *DictManager) translateSlice(sliceValue reflect.Value, ctx context.Context, prefetched map[lookupResultKey]string, skipCache bool, snap *runtimeState) error {
+	w := &walk{ctx: ctx, prefetched: prefetched, skipCache: skipCache, state: snap}
 	for i := 0; i < sliceValue.Len(); i++ {
 		elem, ok := sliceElemStruct(sliceValue.Index(i))
 		if !ok {
@@ -255,17 +257,20 @@ func (dm *DictManager) translateFieldWithTranslator(field reflect.Value, fieldCf
 	// 调用翻译器：带 ctx 且翻译器支持时走 ContextTranslator
 	var translatedValue string
 	var err error
-	if lt, ok := fieldCfg.translator.(*lookupTranslator); ok && w.skipCache {
-		ctx := w.ctx
-		if ctx == nil {
-			ctx = context.Background()
+	ctx := w.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if lt, ok := fieldCfg.translator.(*lookupTranslator); ok && lt.owner != nil {
+		// Isolated：整次调用固定使用同一代后端
+		if w.skipCache {
+			translatedValue, err = lt.mgr.lookupDirectWith(ctx, lt.backend(w.state), lt.parts, fmt.Sprintf("%v", sourceValue), w.prefetched)
+		} else {
+			translatedValue, err = lt.mgr.lookupWith(ctx, lt.backend(w.state), lt.group, lt.parts, fmt.Sprintf("%v", sourceValue), w.prefetched)
 		}
+	} else if lt, ok := fieldCfg.translator.(*lookupTranslator); ok && w.skipCache {
 		translatedValue, err = lt.mgr.lookupDirect(ctx, lt.parts, fmt.Sprintf("%v", sourceValue), w.prefetched)
 	} else if lt, ok := fieldCfg.translator.(*lookupTranslator); ok && w.prefetched != nil {
-		ctx := w.ctx
-		if ctx == nil {
-			ctx = context.Background()
-		}
 		translatedValue, err = lt.mgr.lookup(ctx, lt.group, lt.parts, fmt.Sprintf("%v", sourceValue), w.prefetched)
 	} else if ct, ok := fieldCfg.translator.(ContextTranslator); ok && w.ctx != nil {
 		translatedValue, err = ct.TranslateContext(w.ctx, sourceValue, fieldCfg.fieldName, fieldCfg.translatorTag)
