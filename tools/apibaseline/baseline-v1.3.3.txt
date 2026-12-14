@@ -1,0 +1,138 @@
+func BatchTranslate(any, bool) error
+func BatchTranslateOf([]*T, bool) error
+func ClearDBCache()
+func ClearDictTableCache()
+func ClearDictTableTwoCache()
+func CreateDictTableTranslatorFromDB(*sql.DB, string) DictTableTranslator
+func CreateDictTableTranslatorFromDBWithConfig(*sql.DB, *TableConfig) DictTableTranslator
+func CreateDictTableTwoTranslatorFromDB(*sql.DB, string, string) DictTableTwoTranslator
+func CreateDictTableTwoTranslatorFromDBWithConfig(*sql.DB, *TableConfig, *TableConfig) DictTableTwoTranslator
+func DefaultDictDataTableConfig(string) *TableConfig
+func DefaultDictTypeTableConfig(string) *TableConfig
+func DefaultEnumTranslator() *EnumTranslator
+func DefaultTableConfig(string) *TableConfig
+func EnableDBCache(bool)
+func EnableDictTableCache(bool)
+func EnableDictTableTwoCache(bool)
+func GetConfig() *Config
+func GetDict(string) map[string]string
+func GetEnum(string) map[string]string
+func GetFramework() *Framework
+func Mask(any) error
+func MaskOf(*T) error
+func NewBatchQueryOptimizer() *BatchQueryOptimizer
+func NewDictManager() *DictManager
+func NewFramework(*Config) *Framework
+func NewMemoryCache(int) Cache
+func NewPerformanceMonitor() *PerformanceMonitor
+func NewPreloadManager() *PreloadManager
+func NewStrategyManager() *StrategyManager
+func RegisterDBTranslator(DBTranslator)
+func RegisterDict(string, map[string]string)
+func RegisterDictTableTranslator(DictTableTranslator)
+func RegisterDictTableTwoTranslator(DictTableTwoTranslator)
+func RegisterEnum(string, map[string]string)
+func RegisterMaskFormat(string, MaskFormatter)
+func RegisterMiddleware(Middleware)
+func RegisterPlugin(Plugin) error
+func RegisterTranslator(string, Translator)
+func RegisterTranslatorFactory(TranslatorFactory)
+func RegisterUnWrapper(UnWrapper)
+func ResetConfig()
+func SetConfig(*Config)
+func Translate(any) error
+func TranslateBatch(any, *BatchOptions) error
+func TranslateOf(*T) error
+func TranslateWith(any, ...Option) error
+func TranslateWithOptions(any, *TranslateOptions) error
+func WithContext(context.Context) Option
+func WithParallel() Option
+func WithoutPrefetch() Option
+method BatchQueryOptimizer.AddQuery(string, string, func(string, error))
+method BatchQueryOptimizer.ExecuteBatch(string, func([]string) (map[string]string, error))
+method DBTranslatorFunc.Query(string, string, string, any) (string, error)
+method DefaultTranslateStrategy.Name() string
+method DefaultTranslateStrategy.Translate(*TranslateContext) error
+method DictManager.BatchTranslate(any, bool) error
+method DictManager.GetDict(string) map[string]string
+method DictManager.Mask(any) error
+method DictManager.RegisterDict(string, map[string]string)
+method DictManager.RegisterMaskFormat(string, MaskFormatter)
+method DictManager.RegisterTranslator(string, Translator)
+method DictManager.Translate(any) error
+method DictManager.TranslateBatch(any, *BatchOptions) error
+method DictManager.TranslateWith(any, ...Option) error
+method DictManager.TranslateWithOptions(any, *TranslateOptions) error
+method DictTableTranslatorFunc.QueryDict(string, string) (string, error)
+method DictTableTwoTranslatorFunc.QueryDict(string, string) (string, error)
+method EnumTranslator.Get(string) map[string]string
+method EnumTranslator.Register(string, map[string]string)
+method EnumTranslator.Translate(any, string, string) (string, error)
+method Framework.ClearCache() error
+method Framework.GetMetrics() map[string]*Metric
+method Framework.Init() error
+method Framework.Preloaded(string, string) (string, bool)
+method Framework.RegisterDict(string, map[string]string)
+method Framework.RegisterTranslator(string, Translator)
+method Framework.Translate(any, ...*TranslateOptions) error
+method Metric.GetAverageTime() int64
+method PerformanceMonitor.GetMetrics() map[string]*Metric
+method PerformanceMonitor.Record(string, int64, error)
+method PreloadManager.Clear()
+method PreloadManager.Get(string, string) (string, bool)
+method PreloadManager.Preload(string, func() (map[string]string, error)) error
+method StrategyManager.GetStrategy(string) TranslateStrategy
+method StrategyManager.RegisterStrategy(TranslateStrategy)
+method StrategyManager.SetDefaultStrategy(TranslateStrategy)
+method TableConfig.BuildQuery(string) (string, []any)
+method TableConfig.BuildQueryAll(string) (string, []any)
+method TableConfig.BuildQueryIn(string, []string) (string, []any)
+method TableConfig.BuildQueryWithKey(string, string) (string, []any)
+method TableConfig.BuildTypeCheckQuery(string) (string, []any)
+method TranslatorFunc.Translate(any, string, string) (string, error)
+method UnWrapperFunc.UnWrap(any) (any, error)
+type BatchOptions struct { Parallel bool; BatchQuery bool; Concurrency int }
+type BatchQueryOptimizer struct {  }
+type Cache interface { Clear() error; Delete(string) error; Get(string) (string, bool); Set(string, string, int) error }
+type CacheConfig struct { Enabled bool; Type string; TTL int; MaxEntries int; CustomCache Cache }
+type Config struct { Performance PerformanceConfig; Cache CacheConfig; Extensions ExtensionsConfig; Custom map[string]any }
+type ContextTranslator interface { TranslateContext(context.Context, any, string, string) (string, error) }
+type DBBatchTranslator interface { QueryBatch(context.Context, string, string, string, []string) (map[string]string, error) }
+type DBContextTranslator interface { QueryContext(context.Context, string, string, string, any) (string, error) }
+type DBTranslator interface { Query(string, string, string, any) (string, error) }
+type DBTranslatorFunc func(table string, keyField string, valueField string, key any) (string, error)
+type DefaultTranslateStrategy struct {  }
+type DictManager struct {  }
+type DictTableBatchTranslator interface { QueryDictBatch(context.Context, string, []string) (map[string]string, error) }
+type DictTableContextTranslator interface { QueryDictContext(context.Context, string, string) (string, error) }
+type DictTableLoader interface { LoadDict(context.Context, string) (map[string]string, error) }
+type DictTableTranslator interface { QueryDict(string, string) (string, error) }
+type DictTableTranslatorFunc func(dictType string, dictKey string) (string, error)
+type DictTableTwoTranslator interface { QueryDict(string, string) (string, error) }
+type DictTableTwoTranslatorFunc func(dictTypeCode string, dictKey string) (string, error)
+type EnumTranslator struct {  }
+type ExtensionsConfig struct { Middlewares []Middleware; Plugins []Plugin; TranslatorFactories map[string]TranslatorFactory }
+type Framework struct { Strategies *StrategyManager }
+type MaskFormatter func(s string) string
+type Metric struct { Count int64; TotalTime int64; MinTime int64; MaxTime int64; ErrorCount int64 }
+type Middleware interface { AfterTranslate(*TranslateContext) error; BeforeTranslate(*TranslateContext) error }
+type Option func(*translateOpts)
+type PerformanceConfig struct { BatchQueryThreshold int; ParallelThreshold int; MaxConcurrency int; PreloadDicts []string; DBPoolSize int }
+type PerformanceMonitor struct {  }
+type Plugin interface { Execute(*TranslateContext) error; Init(map[string]any) error; Name() string }
+type PreloadManager struct {  }
+type StatusFieldConfig struct { FieldName string; EnabledValue string; DisabledValue string }
+type StrategyManager struct {  }
+type TableConfig struct { TableName string; Fields TableFields; StatusField *StatusFieldConfig; SortField string }
+type TableFields struct { TypeField string; KeyField string; ValueField string }
+type TranslateContext struct { SourceValue any; FieldName string; FieldType string; TagValue string; Result string; Metadata map[string]any; Skip bool; Error error }
+type TranslateOptions struct { Strategy string; SkipCache bool; BatchMode bool; Parallel bool; Context map[string]any }
+type TranslateStrategy interface { Name() string; Translate(*TranslateContext) error }
+type Translator interface { Translate(any, string, string) (string, error) }
+type TranslatorFactory interface { Create(map[string]any) (Translator, error); Type() string }
+type TranslatorFunc func(value any, fieldName string, tagValue string) (string, error)
+type UnWrapper interface { UnWrap(any) (any, error) }
+type UnWrapperFunc func(value any) (any, error)
+var ErrNotPointer error
+var ErrNotSlice error
+var ErrNotStruct error

@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `tools/apibaseline`：stdlib-only 的公开 API 基线工具（`go/ast` + `go/types`），
+  输出可机器 diff 的声明行；`tools/apibaseline/baseline-v1.3.3.txt` 为基线。
+- `tests/audit`：v1.4.0 架构评估的行为特征化测试（Legacy 行为基线，进默认 CI）；
+  `race_probe_test.go` 用 `//go:build auditrace` 隔离会主动触发 race 的探针。
+- `docs/architecture-assessment-v1.4.md`（rev2）与 `docs/adr/0002-runtime-state-ownership.md`（提议）。
+
+### Notes
+
+- 以上仅为文档与测试/工具资产，**不改变库的任何行为或公开 API**。
+
 ## [1.3.3] - 2026-12-13
 
 ### Changed

@@ -1,10 +1,17 @@
-# v1.4.0 架构可行性评估：运行时状态的所有权与生命周期
+# v1.4.0 架构可行性评估（修订版 rev2）：运行时隔离契约
 
-> 文档头：`status: proposed for review` · `owner: maintainer` · `last_verified: 2026-12-13`（基于 main `798e511` / v1.3.3）
+> 文档头：`status: proposed for review (rev2)` · `owner: maintainer` · `last_verified: 2026-12-13`
+> 基线：`main@798e511`（v1.3.3）· 本轮**只做审计与评估**，未修改任何生产代码
 >
-> 本轮**只做审计与评估**：未修改任何生产代码。评估用的探针跑在 `main` 的临时 worktree 里，
-> 因为其中 3 个探针会主动触发 race detector，不合适作为常驻测试提交。
-> 结论见 [ADR 0002](adr/0002-runtime-state-ownership.md)（状态：提议，待 Owner 决策）。
+> **rev2 修订要点**（依据 Owner 复审意见）：
+> 1. 废弃"每组件 nil 回落全局"的设计，改为 **Legacy / Isolated 两种显式运行模式**，共用一套执行引擎。
+> 2. D2/D3 重新定性为 **API 设计缺陷与历史兼容风险**（R1/R2），不作 PATCH 缺陷处理。
+> 3. `Framework` 明确为门面：**自身不持有翻译期配置**，其 `DictManager` 可以持有自己的配置。
+> 4. D5 修复不仅是换 manager，还要保证默认策略**不绕过**普通路径的选项/中间件/错误/指标语义。
+> 5. API 基线改为 **AST + go/types 机器可比对**（工具已落地），数量统计降为辅助。
+> 6. `TranslateOptions.Context` 与"指标只在 Framework"重新定性为**设计选择**（N1/N2），不是缺陷。
+> 7. 探针以**可复现代码**交付（`tests/audit/`），会触发 race 的部分用构建标签隔离。
+> 8. 新增 12 项实例隔离验收矩阵，并要求 **Legacy 与 Isolated 分别**做性能测量。
 
 ---
 
@@ -13,452 +20,438 @@
 ### 1.1 三层入口，两条执行路径
 
 ```
-包级 API（defaultManager）                      Framework（独立 manager）
+包级 API（defaultManager）                      Framework（自持 manager + config）
   Translate / TranslateWith          │            Framework.Translate
-  BatchTranslate / TranslateBatch    │              └─ TranslateWithOptions  ← 读全局配置的中间件
-  TranslateWithOptions               │              └─ 记录指标（全局配置无关）
-  Mask / MaskOf                      │
+  BatchTranslate / TranslateBatch    │              ├─ ResolveStrategy（命名策略 → 自成一条路径）
+  TranslateWithOptions               │              ├─ 否则 TranslateWithOptions（读**全局**中间件）
+  Mask / MaskOf                      │              └─ 记录指标（仅此路径）
         │                            │
         └────────────┬───────────────┘
                      ▼
         DictManager.TranslateWith(v, opts...)
-          ├─ tryUnwrap（dm.unwrappers，可变切片）
+          ├─ tryUnwrap（dm.unwrappers，可变切片，无锁）
           ├─ translateSliceOpts → prefetchSlice（GetConfig().BatchQueryThreshold）
-          │      └─ prefetch（lookupManager.prefetch，缓存读写）
           └─ translateStructV
-                ├─ getOrCreateConfig（dm.configCache，per-type）
-                ├─ 嵌套递归 / visited
+                ├─ getOrCreateConfig（dm.configCache）
                 └─ translateField / translateFieldWithTranslator
-                       ├─ dict     → dm.loadReg().dicts[...]        ← 实例级
-                       ├─ enum     → DefaultEnumTranslator()        ← 进程级单例
-                       ├─ translate→ dm.loadReg().translators[...]  ← 实例级
-                       ├─ db       → defaultDBTranslatorManager     ← 进程级单例
-                       ├─ dictTable→ defaultDictTableManager        ← 进程级单例
+                       ├─ dict      → dm.loadReg().dicts[...]      ← 实例级
+                       ├─ enum      → DefaultEnumTranslator()      ← 进程级单例
+                       ├─ translate → dm.loadReg().translators[...] ← 实例级
+                       ├─ db        → defaultDBTranslatorManager    ← 进程级单例
+                       ├─ dictTable → defaultDictTableManager       ← 进程级单例
                        └─ dictTableTwo → defaultDictTableTwoManager ← 进程级单例
                                               └─ resultCache（GetConfig().Cache）
 ```
 
-### 1.2 关键事实（可直接对照代码）
+### 1.2 关键事实（代码位置）
 
-| 事实 | 代码位置 |
+| 事实 | 位置 |
 | --- | --- |
 | 包级 API 只是 `defaultManager` 的薄委托 | `registry.go:9,14,19`、`translate.go:13,23`、`mask.go:24,58`、`options.go:72,104`、`batch.go:19` |
-| 三类 DB 后端是包级单例，`db:`/`dictTable:`/`dictTableTwo:` 标签**写死**用它们 | `backend.go:47-50`、`backend.go:77,112,126` |
-| 枚举是包级单例，`enum:` 标签写死用 `DefaultEnumTranslator()` | `enum.go:17,91`、`metacache.go`（构建配置时取单例） |
-| 结果缓存挂在**后端快照**上，不在 manager 上 | `lookup.go:15-24`、`result_cache.go:16-60` |
-| 配置读取一律 `GetConfig()`（进程级快照） | `result_cache.go:36`、`prefetch.go:12`、`options.go:96`、`batch.go:53` |
-| `Framework` 自持 `config *Config`，只用于 Init/ClearCache | `framework.go:10-35` |
-| 中间件只从**全局配置**读，Framework 自己的 `config.Extensions.Middlewares` 不参与 | `options.go:121,147` |
+| 三类 DB 后端是包级单例，标签写死用它们 | `backend.go:47-50`、`backend.go:77,112,126` |
+| 枚举是包级单例，`enum:` 写死用 `DefaultEnumTranslator()` | `enum.go:17,91`、`metacache.go` |
+| 结果缓存挂在后端快照上，不在 manager 上 | `lookup.go:15-24`、`result_cache.go:16-60` |
+| 翻译期配置一律 `GetConfig()` | `result_cache.go:36`、`prefetch.go:12`、`options.go:96`、`batch.go:53` |
+| `Framework` 自持 `config`，只用于 Init/ClearCache | `framework.go:10-35` |
+| 中间件只从全局配置读 | `options.go:121,147` |
 | 指标只在 Framework 路径记录 | `framework.go:76-92` |
-| `defaultFramework` 在包初始化时用当时配置创建，之后不重建 | `framework.go:128-141` |
+| `defaultFramework` 在 init 时创建，不随 `SetConfig` 重建 | `framework.go:128-141` |
 
 ---
 
 ## 2. 运行时状态所有权矩阵
 
-证据列对应第 3 节探针编号（A1…A15）。
+新增"v1.4.0 目标"列：**Legacy** 保持现归属，**Isolated** 全部归 manager。
 
-| 状态 | 当前所有者 | 是否随 `DictManager` 隔离 | 证据 | 备注 |
+| 状态 | 现所有者 | 现隔离 | Isolated 目标 | 证据 |
 | --- | --- | --- | --- | --- |
-| 字典注册表 | 每个 `DictManager`（COW） | ✅ | A1 | 唯一真正实例化的状态 |
-| 自定义翻译器 | 每个 `DictManager`（COW） | ✅ | — | `RegisterTranslator` 清元数据缓存 |
-| 自定义脱敏格式 | 每个 `DictManager`（COW） | ✅ | A11 | 并发安全 |
-| 内置脱敏格式 | 包级只读 map | ➖（共享无害） | — | 包外不可改 |
-| 枚举 | 包级 `EnumTranslator` | ❌ | A2 | 并发安全，但无法按实例区分 |
-| DB / dictTable / dictTableTwo 后端 | 包级 `lookupManager` ×3 | ❌ | A3 | `Clear*Cache` 影响所有实例 |
-| 结果缓存 | 挂在后端快照上 | ❌ | A3 | 跨实例命中；命名空间按"后端代次" |
-| 全局配置 | 包级 `atomic.Pointer[Config]` | ❌ | A4、A13 | 且库持有**调用方对象**（A6） |
-| 类型元数据 `structConfig` | 每个 `DictManager` | ✅ | — | 内含 translator 实例 → 天然绑定 |
-| 脱敏元数据 `maskConfig` | 每个 `DictManager` | ✅ | — | 内含格式函数 |
-| 解包器 `unwrappers` | 每个 `DictManager`（**可变 slice，无锁**） | 半 | A9 | 并发注册会 race |
-| 预加载 | 每个 `Framework` | ✅ | A5 | 只读 `f.config.PreloadDicts` |
-| 指标 | 每个 `Framework` | ✅ | A10 | 包级路径不计 |
-| 策略注册表 | 每个 `Framework`（无锁） | ✅（但无并发保护） | A8 | |
-| `defaultManager` / `defaultFramework` | 包级 | — | — | 包级 API 的实际承载体 |
-
-**结论**：当前"隔离"只覆盖了注册表与两套元数据；真正影响业务数据的部分（枚举、DB 后端、
-结果缓存、配置）全是进程级。这意味着 `NewDictManager()` 无法支持"多租户 / 多数据源 / 多环境"
-这类场景——这正是 v1.4.0 要解决的。
+| 字典注册表 | 每个 `DictManager`（COW） | ✅ | 同（不改） | A1 |
+| 自定义翻译器 | 每个 `DictManager`（COW） | ✅ | 同 | — |
+| 自定义脱敏格式 | 每个 `DictManager`（COW） | ✅ | 同 | A11 |
+| 内置脱敏格式 | 包级只读 map | 共享无害 | 同 | — |
+| 枚举 | 包级 `EnumTranslator` | ❌ | **per-manager** | A2 |
+| DB / dictTable / dictTableTwo 后端 | 包级 `lookupManager` ×3 | ❌ | **per-manager** | A3 |
+| 结果缓存 | 挂后端快照 | ❌ | **随 per-manager 后端** | A3 |
+| 配置 | 包级 `atomic.Pointer[Config]` | ❌ | **per-manager 快照** | A4 |
+| 类型元数据 `structConfig` | 每个 `DictManager` | ✅ | 同（内含 translator 绑定，必须实例化） | — |
+| 脱敏元数据 `maskConfig` | 每个 `DictManager` | ✅ | 同 | — |
+| 解包器 `unwrappers` | 每个 `DictManager`（可变 slice，无锁） | 半 | 同 + **COW 化**（D1） | A9 |
+| 预加载 | 每个 `Framework` | ✅ | 同（数据来自所属 manager 的后端） | A5 |
+| 指标 | 每个 `Framework` | ✅ | 同（设计选择 N2） | A10 |
+| 策略注册表 | 每个 `Framework`（**无锁**） | ✅但无保护 | 同 + **加锁**（D4） | A8 |
+| `defaultManager` / `defaultFramework` | 包级 | — | 仅作 Legacy 默认实例 | — |
 
 ---
 
-## 3. 已确认的问题与技术债清单
+## 3. 问题清单（重新分类）
 
-分类：**D** = 已确认缺陷（与文档承诺或直觉行为冲突）；**L** = 架构限制；**C** = 历史兼容行为；
-**U** = 尚未验证的风险。
+分类：**D** 确认缺陷（v1.3.4 修）· **R** API 设计缺陷/历史兼容风险（v1.4.0 用新契约解决，旧接口保持）·
+**L** 架构限制（v1.4.0 目标）· **N** 设计选择（不是缺陷）· **U** 未验证风险。
 
-### D1 · `RegisterUnWrapper` 存在数据竞争（违反包文档承诺）
+### 3.1 D 类：确认缺陷（PATCH 修复，v1.3.4）
 
-- 位置：`unwrapper.go:22`（`defaultManager.unwrappers = append(...)`）、`translate.go` 中 `tryUnwrap` 遍历。
-- 证据：探针 A9 在 `-race` 下报 `WARNING: DATA RACE`。
-- 影响：包文档写明 "All functions are safe for concurrent use; the registry is copy-on-write"。
-  解包器是唯一没进 COW 注册表的注册项，属于**承诺与实现不一致**。
-- 严重度：中（注册通常在启动期，但库承诺了并发安全，且 Web 框架里很容易在请求路径注册）。
+**D1 · `RegisterUnWrapper` 与翻译并发会 race**
+- 位置 `unwrapper.go:22`（`defaultManager.unwrappers = append(...)`），`translate.go` 的 `tryUnwrap` 遍历同一 slice。
+- 证据：`tests/audit/race_probe_test.go::TestRaceD1UnwrapperRegistration`（`-tags auditrace -race`）。
+- 定性：**库缺陷**。包文档承诺 "All functions are safe for concurrent use; the registry is copy-on-write"，
+  解包器是唯一没进 COW 的注册项。
+- 修法：`unwrappers` 改成 `atomic.Pointer[[]UnWrapper]`（或与 registry 合并），注册时 COW，读路径原子 Load。
 
-### D2 · `SetConfig` 长期持有调用方对象，任何就地修改都是 race
+**D4 · `StrategyManager` 无并发保护**
+- 位置 `strategy.go:26-48`；`Framework.Strategies` 是公开字段。
+- 证据：`TestRaceD4StrategyManagerRegistration`。
+- 修法：`RWMutex` 或 COW 快照（与 registry 风格一致）。
 
-- 位置：`config_global.go:79-87`（`configValue.Store(config)`，不拷贝）。
-- 证据：探针 A6 在 `-race` 下报 race（写 `cfg.Cache.TTL`，读 `GetConfig().Cache.TTL`）。
-- 影响：调用方"拿到自己的 cfg 改一改就生效"的直觉写法会 race；v1.3.2 曾改为拷贝又退回，
-  因为现有测试就是这种写法。
-- 严重度：高（配置是典型会被运行时修改的对象，且 race 难复现）。
+**D5 · `DefaultTranslateStrategy` 绕过所属 manager，且自成一条不完整路径**
+- 位置 `strategy.go:50-61`（直接 `defaultManager.Translate`）。
+- 证据：`tests/audit/behavior_test.go::TestKnownDefectD5_DefaultStrategyUsesGlobalManager`
+  （Framework 上注册的字典，经命名策略翻译为空）。
+- 定性：**库缺陷**，且是 v1.3.2 修"空实现"时引入的。
+- 修法要求（不止换 manager）：
+  1. `Framework.Translate` 解析到内置默认策略时，**走与普通路径完全相同的一次调用**
+     （`manager.TranslateWithOptions`），从而保留 `Parallel` / `SkipCache` / `Metadata` /
+     中间件 / 错误传播语义；
+  2. 指标只在 Framework 出口记录一次，不重复计数；
+  3. 直接调用 `DefaultTranslateStrategy.Translate(ctx)` 时，使用 `ctx.Manager`（新增可选字段）
+     指向的 manager；未设置时回落 `defaultManager`（Legacy 兼容）；
+  4. 用户自定义策略维持现有扩展语义（由用户自己决定走什么路径）。
 
-### D3 · 配置注册存在"丢失更新"
+### 3.2 R 类：API 设计缺陷与历史兼容风险（不作为 PATCH 修）
 
-- 位置：`config_global.go:63-72`（`updateConfig` 克隆当前快照后 Store）、`SetConfig`（直接覆盖）。
-- 证据：探针 A13 —— `RegisterMiddleware` 之后再 `SetConfig(旧快照)`，中间件数量回到 0，无告警。
-- 影响：并发/顺序混用 `SetConfig` 与 `Register*` 时，注册结果可能被静默丢弃。
-- 严重度：中（不会 panic，但行为不可预测）。
+**R1 · `SetConfig` 长期持有调用方对象（别名风险）**
+- 位置 `config_global.go:79-87`（`configValue.Store(config)`，不拷贝）。
+- 事实：现有文档已明确"设置后不得就地修改传入对象""`GetConfig` 返回的快照不得就地修改"。
+  探针（`TestRiskD2SetConfigAliasing`）按**契约反例**使用才触发 race。
+- 定性：**API 设计缺陷**——库把调用方可变对象当全局状态持有，契约只能靠文档约束，无法由编译器保证；
+  但不是"库自身违反并发安全承诺"。旧接口保持历史契约，**不改变语义**。
+- 新契约（Isolated）：构造/设置时**结构化复制**；对外返回独立快照；`CustomCache`、插件、翻译器等
+  接口对象按引用复制，其并发安全仍由调用方负责。
+- 明确不做：不对 `map[string]any` 里的任意值做通用深拷贝（不可判定、会破坏用户语义）。
 
-### D4 · `StrategyManager` 无并发保护
+**R2 · `SetConfig` 是完整替换，会覆盖增量注册**
+- 现象：`RegisterMiddleware` 之后再 `SetConfig(旧快照)`，注册项消失（无告警）。
+- 定性：**符合"完整替换"语义**，不是并发缺陷。风险在于两种语义（替换 / 增量）没有在类型层面区分。
+- 处理：文档明确"`SetConfig` = 完整替换"；Isolated 模式提供 `m.SetConfig`（替换）与注册方法（增量），
+  并在 `CHANGELOG` 与 `docs/compatibility.md` 写明顺序语义。**不引入 MergeConfig 之类的第三态**。
 
-- 位置：`strategy.go:26-48`（普通 map，无锁）。
-- 证据：探针 A8 在 `-race` 下报 race。
-- 影响：`Framework.Strategies` 是公开字段，注册/读取并发即 race。
-- 严重度：中（与 D1 同类）。
+### 3.3 L 类：架构限制（v1.4.0 解决）
 
-### D5 · `DefaultTranslateStrategy` 用 `defaultManager`，绕过 Framework 自己的注册表
+| 编号 | 限制 | 证据 | Isolated 下的目标 |
+| --- | --- | --- | --- |
+| L1 | 枚举无法按实例隔离 | A2 | per-manager `EnumTranslator` |
+| L2 | DB 后端与结果缓存无法按实例隔离；包级 `Clear*Cache` 波及所有实例 | A3 | per-manager `lookupManager` ×3；实例级 `Clear*` 只换自己的命名空间 |
+| L3 | 配置无法按实例覆盖（TTL/容量/阈值） | A4 | per-manager 配置快照 |
+| L4 | Framework 与全局配置"劈叉"（Init 用 `f.config`，翻译用全局） | A5 | Framework 自身不持翻译期配置；配置归 manager |
+| L5 | `Framework.ClearCache()` 不触及 DB 结果缓存 | A14 | 语义按模式明确：Legacy 保持，Isolated 只做本实例命名空间失效 |
 
-- 位置：`strategy.go:50-61`（`defaultManager.Translate(ctx.SourceValue)`）。
-- 证据：探针 A7 —— 在 `Framework` 上 `RegisterDict` 后，用命名策略翻译得到空结果。
-- 影响：v1.3.2 把"空实现"改成委托（修了静默失效），但委托对象选错了。属于**修复引入的新缺陷**。
-- 严重度：中（只在显式使用命名策略时触发）。
+### 3.4 N 类：设计选择（明确**不是**缺陷）
 
-### L1 · 枚举无法按实例隔离
+| 编号 | 事实 | 理由 |
+| --- | --- | --- |
+| N1 | `TranslateOptions.Context` 是 `map[string]any`，作为中间件 Metadata，不能取消请求 | 命名有歧义，但语义已在文档写明；真正的取消入口是 `TranslateWith(WithContext)`（A16 证明其有效）。未来如需 ctx 传播，**新增**入口，不复用该字段 |
+| N2 | 指标只在 `Framework.Translate` 记录 | 普通翻译是热路径（~100ns/op），不应为观测承担额外开销；Isolated/Legacy 均保持 |
+| N3 | `Framework.config.Cache` 不影响翻译缓存 | 归入 L4 处理（配置所有权），不单列缺陷 |
 
-- 位置：`enum.go:17`、`metacache.go`（配置构建时写死 `DefaultEnumTranslator()`）。
-- 证据：A2（两个实例都看得到同一份枚举）。
-- 业务影响：多租户/多语言/多环境共用一份枚举，只能靠"键前缀"人肉隔离；`EnumTranslator.Register`
-  是全局写，一个租户注册会影响所有租户。
+### 3.5 U 类：未验证风险（保留，实施前需专项验证）
 
-### L2 · DB 后端与结果缓存无法按实例隔离
-
-- 位置：`backend.go:47-50,77,112,126`。
-- 证据：A3 —— 实例 B 直接命中实例 A 的缓存（0 次追加查询）；`ClearDictTableCache()`（包级）
-  让所有实例的缓存失效。
-- 业务影响：一个进程内无法连两个库；无法做灰度/分环境；A 租户的字典写进 B 租户的缓存。
-
-### L3 · 配置无法按实例覆盖
-
-- 位置：`result_cache.go:36`、`prefetch.go:12`、`options.go:96`、`batch.go:53`。
-- 证据：A4 —— 全局把 `MaxEntries` 设成 1，另一个实例的缓存行为同步改变。
-- 业务影响：不同业务共用一套 TTL/容量/阈值；大批量业务想要的并行阈值会拖累小请求业务。
-
-### L4 · Framework 与全局配置"劈叉"（双配置源）
-
-- 位置：`framework.go:22`（config 来自入参或 `GetConfig()`）、`framework.go:44-58`（Plugins/PreloadDicts 读 `f.config`）、
-  `options.go:121`（Middlewares 读全局）。
-- 证据：A5 —— `Framework` 自带的中间件 0 次调用，全局中间件 1 次调用；`PreloadDicts` 却确实读 `f.config`。
-- 业务影响：`NewFramework(cfg)` 的语义无法用一句话说清；用户以为隔离了，其实一半是全局。
-- 另外：`defaultFramework` 在 init 时用**当时**的配置创建，之后 `SetConfig` 不会重建（`framework.go:128-141`）。
-
-### L5 · `Framework.ClearCache()` 不触及 DB 结果缓存
-
-- 证据：A14 —— 调用后同一个 key 依旧命中，0 次追加查询。
-- 业务影响：字典在数据库里改了，用户调 `ClearCache()` 却发现"没生效"，只能改用包级
-  `ClearDictTableCache()`——而后者又会清掉所有实例（L2）。
-
-### L6 · `TranslateOptions.Context` 不能取消；`WithContext` 只在另一条 API 上
-
-- 位置：`options.go:33-47`（Context 只作为 Metadata）、`translate.go` 的 `WithContext`。
-- 证据：A15 —— 已取消的 ctx 不影响翻译。
-- 业务影响：请求超时无法传播到 DB 查询；两条入口（`TranslateWith` vs `Framework.Translate`）能力不同。
-
-### L7 · 指标只覆盖 Framework 路径
-
-- 证据：A10 —— 包级 `Translate` 后指标仍为 0 项。
-- 业务影响：绝大多数用户走包级 API，等于没有观测；`GetMetrics()` 容易误导。
-
-### C1 · 已确认的"兼容行为"（不是缺陷，但限制目标架构）
-
-| 行为 | 状态 |
-| --- | --- |
-| `Enable*Cache(true/false)`、`Clear*Cache()` 只影响进程级那一份 | 保持，除非引入实例级后端 |
-| `NewDictManager()` 共享枚举/后端/配置 | 保持（v1.4.0 目标是在**不改变默认行为**的前提下提供实例化能力） |
-| `Framework.config.Cache` 只用于 `ClearCache` 与内部内存缓存 | 待决策（收敛语义属行为变更） |
-| `Cache.Type` 从未被读取 | 死配置 |
-| `Performance.DBPoolSize` 从未被读取（已标 Deprecated） | 死配置 |
-| `Extensions.TranslatorFactories` 只被注册，从未用于创建翻译器 | 半死配置 |
-| `Plugin.Execute` 从未被调用（只 `Init`） | 半死配置 |
-| `TranslateOptions.BatchMode` 未被消费 | 死配置 |
-
-### U1 · 尚未验证的风险
-
-1. `resultCache` 的 key 含后端代次随机 nonce（`result_cache.go:27-32`）——若未来共享 `CustomCache`，
-   进程重启后旧条目不可达且按 TTL 才回收；未测长时间运行的内存增长曲线。
-2. `lookupManager.prefetch` 的错误路径：批查失败时 `batchErr` 只保留最后一次，且部分成功的结果
-   已写入缓存（未测"后端部分失败"的语义）。
-3. `dictTableTwo` 每次未命中要两次往返（类型表校验 + 数据表），批量时校验被折叠为一次；
-   未测高并发下的往返放大。
-4. 并行批量共享 visited 锁在高争用下的伸缩性（`batch.go`），当前只有 20k 规模的单点数据。
-5. 元数据缓存无上限（`dm.configCache` / `maskConfigCache` 以 `reflect.Type` 为键），
-   动态构造类型的场景（`reflect.StructOf`）会无界增长——`FuzzMask` 就用到了这种模式。
+1. `resultCache` 的 key 含后端代次 nonce（`result_cache.go:27-32`）：共享 `CustomCache` 时旧条目只能靠 TTL 回收，长时间运行的内存曲线未测。
+2. `prefetch` 的错误路径：批查失败只保留最后一次错误，部分成功结果已写入缓存（未测"后端部分失败"语义）。
+3. `dictTableTwo` 未命中要两次往返（类型校验 + 数据），高并发往返放大未测。
+4. 并行批量共享 visited 锁的伸缩性只在 20k 规模有单点数据。
+5. 元数据缓存以 `reflect.Type` 为键且无上限，动态类型（`reflect.StructOf`）场景会无界增长。
 
 ---
 
-## 4. 目标架构（单一推荐）
+## 4. 目标架构：明确的运行时隔离契约
 
-### 4.1 核心原则：状态跟着所有者走，入口只是门面
+### 4.1 两种模式，一套引擎
 
-```
-                     ┌──────────────────────────────────────────┐
-   包级 API ────────► │ defaultManager (*DictManager)            │
-   （薄委托，0 逻辑）  │  registry（COW）                          │
-                     │  metadata cache（per-type）               │
-                     │  runtime: enums / lookups / config 视图    │──► 默认指向进程级单例
-                     └──────────────────────────────────────────┘
-                                     ▲
-                                     │ 复用同一引擎（不复制）
-                     ┌───────────────┴──────────────┐
-                     │ Framework（门面：预加载/指标/策略）│
-                     └──────────────────────────────┘
-```
+| 行为 | **Legacy**（`NewDictManager()`，现有入口） | **Isolated**（新增入口） |
+| --- | --- | --- |
+| 创建方式 | `NewDictManager()` / 包级 API 的默认实例 | `NewIsolatedManager(opts)` |
+| 内存字典 | 独立 | 独立 |
+| 枚举 | 全局共享 | **独立**（空集而非回落） |
+| DB 后端 | 全局共享 | **独立**（未注册即报错） |
+| 结果缓存 | 全局共享 | **独立** |
+| 配置 | 读全局快照 | **实例快照**（构造时拷贝） |
+| 未注册 DB 后端 | 保持现有行为（返回 `xxx translator not registered`） | 同样报错，**不得回落全局** |
+| 隐式回落全局 | 保留历史行为 | **禁止** |
+| 包级 `Register*` / `SetConfig` 是否影响它 | 是 | **否** |
 
-三条硬规则：
-
-1. **`DictManager` 是运行时状态的唯一所有者**。包级 API 不持有任何独立状态，全部委托。
-2. **`Framework` 不持有第二套引擎，也不持有翻译期配置**。它只组合：某个 `DictManager`
-   + 预加载 + 指标 + 策略 + 初始化期配置（Plugins / PreloadDicts）。
-3. **进程级单例只作为"默认值"，不作为"唯一值"**。即：`defaultManager`、`defaultEnumTranslator`、
-   三个 `default*Manager`、`GetConfig()` 都保留，但每个 `DictManager` 可以显式覆盖它们。
-
-### 4.2 每个决策的取舍（原因 / 收益 / 成本 / 兼容性）
-
-#### 决策 1：`DictManager` 持有可选的 runtime 组件（推荐）
+**关键实现约束（禁止"逐组件隐式回落"）**：模式在构造时**一次性绑定**，绑定结果显式写入字段，读路径不做
+`nil → 全局` 判断。
 
 ```go
-// 目标形态（示意，不是本轮要写的代码）
+// 示意：两个构造器，同一套字段；没有 nil 回落分支
 type DictManager struct {
-    reg        atomic.Pointer[registry]   // 已有
-    configCache map[reflect.Type]*structConfig // 已有
-    ...
-    enums   *EnumTranslator                // nil → defaultEnumTranslator
-    lookups [3]*lookupManager              // nil → default{DB,DictTable,DictTableTwo}Manager
-    cfg     atomic.Pointer[Config]         // nil → GetConfig()
+    // 已有
+    reg             atomic.Pointer[registry]
+    configCache     map[reflect.Type]*structConfig
+    maskConfigCache map[reflect.Type]*maskConfig
+    unwrappers      atomic.Pointer[[]UnWrapper] // D1 修复后
+    // 新增：显式绑定，构造时确定
+    legacy  bool                    // 仅用于少数需要区分语义的分支（如 Clear 的作用域）
+    enums   *EnumTranslator         // Legacy: defaultEnumTranslator; Isolated: 新建
+    lookups [3]*lookupManager       // Legacy: default*; Isolated: 新建
+    cfg     func() *Config          // Legacy: GetConfig;  Isolated: 自己的快照
 }
+
+func NewDictManager() *DictManager {            // Legacy，行为不变
+    return newManager(defaultEnumTranslator, defaultLookups, GetConfig)
+}
+func NewIsolatedManager(opts ManagerOptions) (*DictManager, error) { /* 全部新建 */ }
 ```
 
-- 原因：隔离的本质是"同一份代码，换一套状态"，而状态就是这三样（枚举 / 后端+缓存 / 配置）。
-- 收益：一次改造同时解决 L1、L2、L3；`Framework` 自动获得隔离能力（因为它只是门面）。
-- 成本：读路径多 1–3 次指针解引用（nil 检查）。`structConfig` 里固化的 translator 必须在
-  runtime 变更时失效（现有 `RegisterTranslator` 已有该逻辑，扩展即可）。
-- 兼容性：**默认零变化** —— `NewDictManager()` 三者为 nil，行为与今天完全一致；
-  新能力通过新方法提供（API 扩大，需 Owner 批准）。
+`cfg` 用函数字段而非指针字段，是为了让 Legacy 继续"看到"之后的 `SetConfig`（保持兼容），
+而 Isolated 闭包在自己的快照上（互不影响）。代价是每处配置读取一次间接调用；
+配置读取都不在"每个字段"的热路径上（预取/批量/缓存存取），需按 §7 实测。
 
-#### 决策 2：包级 API 保持现状（推荐）
+### 4.2 配置所有权
 
-- 原因：197→149→137 的公开面已经不小，包级 API 是最多用户用的入口，动它收益低风险高。
-- 收益：零迁移成本；`defaultManager` 天然成为"默认实例"。
-- 成本：无。
-- 兼容性：完全兼容。
+| 场景 | 契约 |
+| --- | --- |
+| 包级 `SetConfig` / `GetConfig` | 保持 R1/R2 的现有契约（完整替换；调用方不得就地改） |
+| Isolated 构造 `ManagerOptions.Config` | **结构化复制**成独立快照；之后包级 `SetConfig` 不影响它 |
+| `m.SetConfig(cfg)`（新增） | 复制后替换本实例快照 |
+| 实例注册（`m.RegisterDict` / 新增的实例级 `Register*`） | 增量，互不覆盖 |
+| 接口对象（`CustomCache`、`Plugin`、`Translator`） | 按引用复制；并发安全由调用方保证（文档写明） |
+| 深拷贝范围 | 只做**结构化**复制（字段、slice、map 一层），不对 `map[string]any` 做通用深拷贝 |
 
-#### 决策 3：`Framework` 收敛为纯门面（推荐，属行为变更）
+### 4.3 缓存失效作用域（严格）
 
-- 现状：`f.config` 与全局配置各有分工，导致 L4/L5。
-- 目标：
-  - `Framework.Translate` ≡ `manager.TranslateWithOptions`（唯一差别是记录指标）；
-  - `f.config` 只用于初始化（Plugins / PreloadDicts / 是否启用指标），**不再参与翻译期读取**；
-  - `Framework.ClearCache()` 明确文档化为"清 `manager` 的运行时缓存"，并与包级 `Clear*Cache` 分工写清；
-  - 删除 `f.cache` 这份"从未被结果缓存使用"的内存缓存（`framework.go:38-42`）。
-- 收益：一句话能说清 Framework 的语义；消灭 L4、L5；消除"两套引擎"的观感。
-- 成本：`NewFramework(cfg)` 里希望用 `cfg.Cache` 影响翻译缓存的用户会失效（今天其实也无效，
-  只是有人可能以为有效）。
-- 兼容性：**行为变更**，需要 CHANGELOG 明确；建议放在 MINOR 并给出迁移说明。
-
-#### 决策 4：配置 = 全局默认 + 实例可选覆盖（推荐 B 方案）
-
-| 方案 | 说明 | 结论 |
+| 调用 | Legacy | Isolated |
 | --- | --- | --- |
-| A. 只有全局 | 最简单，实例无法覆盖 TTL/容量/阈值 | 不满足多业务诉求 |
-| **B. 全局默认 + 实例覆盖** | `dm.cfg` 为 nil 时读 `GetConfig()`；`NewDictManagerWithConfig` 之类显式覆盖 | **推荐** |
-| C. 完全实例化 | 每个 manager 一份配置，包级 API 用 init 时快照 | 会让 `SetConfig` 对包级 API 失效，破坏现有约定 |
+| 包级 `ClearDBCache` / `ClearDictTableCache` / `ClearDictTableTwoCache` | 影响所有 Legacy 实例（现状） | **不受影响** |
+| `m.ClearDB(...)` / `m.ClearDictTable(...)`（新增） | 同左（只换本实例命名空间） | 只换本实例命名空间 |
+| `Framework.ClearCache()` | 保持现状（有 `CustomCache` 则调 `Clear()`） | **只做本实例命名空间失效**，绝不调用共享存储的 `Clear()` |
 
-配套必须修 D2/D3：`SetConfig` 改为**拷贝入内**，并明确"之后就地改自己不生效"；
-`Register*` 与 `SetConfig` 的覆盖顺序要写进文档（或让 `SetConfig` 合并而非替换扩展列表）。
+命名空间机制沿用现状：每次后端注册/清空都生成新的 nonce（`result_cache.go:27-32`），
+旧条目不可达、按 TTL 回收。**实例级 API 不得对 `CustomCache` 调用 `Clear()`**。
 
-#### 决策 5：枚举实例化（推荐，但优先级低于 1）
+### 4.4 Framework 的定位与两个构造入口
 
-- 目标：`dm.enums` 为 nil 时用全局单例 → 默认行为不变。
-- 需要同步处理：`structConfig` 里的 enum translator 是构建时捕获的，所以 `dm.enums` 变更要
-  清 `configCache`（与 `RegisterTranslator` 同一机制）。
-- 收益：多语言/多租户可真正隔离；成本：一个字段 + 一处失效逻辑。
+- `Framework` **自身不持有翻译期配置**。它只组合：一个 `DictManager` + 初始化期配置
+  （`Plugins` / `PreloadDicts` / 是否启用指标）+ `PreloadManager` + `PerformanceMonitor` + `StrategyManager`。
+- `NewFramework(cfg)`：**Legacy 绑定**——`manager = NewDictManager()`（Legacy 模式），
+  `cfg` 仅用于 `Init()`（插件、预加载、是否创建内部 cache）。行为与今天**完全一致**（含 `ClearCache`）。
+- `NewFrameworkWithManager(cfg *Config, m *DictManager)`（新增）：**Isolated 绑定**——
+  预加载走 `m` 的后端，翻译走 `m`，包级注册不影响它。
+- `Framework.Translate`：解析策略 →
+  - 内置默认策略 → **直接走 `m.TranslateWithOptions(v, opts)`**（唯一执行路径，语义完整）；
+  - 用户自定义策略 → 保持现有扩展语义（用户自己决定路径）。
+  指标在 Framework 出口记录一次。
+- 删除 `f.cache`（`framework.go:38-42` 那份从未被结果缓存使用的内存缓存）——
+  它只服务于 `ClearCache`，Isolated 下语义已由 §4.3 覆盖。
 
-#### 决策 6：结果缓存跟随后端，不单独抽一层（推荐）
+### 4.5 组件归属与"可共享 / 必须隔离"的判定
 
-- 现状缓存已经挂在 `lookupBackend` 快照上，后端实例化后缓存自然实例化。
-- 若未来需要"多实例共享同一后端缓存"，用显式选项（同一 `*lookupBackend` 指针即可），
-  不加新抽象。
-- 收益：零额外复杂度；成本：无。
+| 数据 | 判定 | 理由 |
+| --- | --- | --- |
+| 字段索引、标签解析、嵌套判定（`fieldStep`/`nestedKind` 等纯数据） | **可共享**（但当前仍每实例一份） | 无运行时引用，共享安全 |
+| `structConfig` / `maskConfig` | **必须隔离** | 内含 translator 实例与自定义格式函数，绑定实例运行时 |
+| `visitKey` / visited 集 | 每次调用私有 | 生命周期 = 一次翻译 |
+| 枚举表 | **必须隔离**（Isolated） | 业务数据，跨租户不可共享 |
+| 结果缓存 | **随后端隔离** | 缓存的是后端数据 |
+| 配置 | **必须隔离**（Isolated） | 影响行为（TTL/容量/阈值） |
+| 内置脱敏格式表 | **共享** | 只读常量表 |
 
-#### 决策 7：元数据"解析结果"与"运行时绑定"分离（**暂不实施**）
-
-- 可行性：`structConfig.fields[].translator` 是唯一绑定运行时的部分；字段索引/标签解析是纯数据。
-- 若做成 `typeShape`（全局可缓存） + `binding`（每实例），可让多实例共享解析成本。
-- 但收益有限（解析只在首次访问该类型时发生，`getOrCreateConfig` 一次），**不建议**为它引入
-  共享元数据层，避免复杂化。**推荐：保持每实例一份元数据**。
-
-#### 决策 8：不引入 `Engine` / `Resolver` / `Provider` 抽象层
-
-- 约束明确要求"不为了架构形式增加抽象层"。上述决策 1 已足以表达隔离，无需新接口。
+**明确不做**：把"纯数据元数据"抽成跨实例共享层（决策 7）——解析成本一次性，收益 < 复杂度。
 
 ---
 
-## 5. API 与行为兼容性分析
+## 5. API 与行为兼容性
 
-### 5.1 公开面口径对账（本轮核对）
+### 5.1 机器可比对的 API 基线（工具已落地）
 
-| 口径 | 数量 | 含义 |
+| 位置 | 说明 |
+| --- | --- |
+| `tools/apibaseline/` | stdlib-only 的 `go/ast` + `go/types` 工具，输出**规范化单行条目**：函数签名、类型底层、导出结构体字段、接口方法、方法集（含泛型约束） |
+| `tools/apibaseline/baseline-v1.3.3.txt` | v1.3.3 基线（138 行） |
+| 用法 | `go run ./tools/apibaseline -dir . > /tmp/api.txt && diff -u tools/apibaseline/baseline-v1.3.3.txt /tmp/api.txt` |
+
+自测已做：在副本包上**新增一个结构体字段**并**把一个函数改成变参**，工具精确报出这两处差异
+（其余 136 行无噪音）。
+
+数量统计降为辅助：生产导出顶层声明 92 + 导出方法 57 = **149**；唯一导出名 121；
+导出结构体字段 49；接口方法 24。早期"197"的口径是 `grep` 跨**全部** `*.go` 求和，
+其中 105 个是测试文件里的 `TestXxx`/`BenchmarkXxx`/`TestUser`，不属于公开 API。
+
+### 5.2 新增 API 清单（受控）
+
+| 新增项 | 必要性 | 兼容性 |
 | --- | --- | --- |
-| 197 | 92 + 105 | 早期用 `grep -c '^func [A-Z]\|^type [A-Z]…'` 跨**全部** `*.go` 求和：92 是生产顶层声明，105 是测试文件里的 `TestXxx`/`BenchmarkXxx`/`TestUser` 等，**不是公开 API** |
-| 149 | 92 + 57 | 生产导出**声明**：顶层 92（函数/类型/变量/常量）+ 导出方法 57 |
-| 121 | — | 生产导出**唯一名字**（方法与同名类型/函数去重后） |
-| 137 | — | `go doc -all` 规范化声明行：含方法行、不含 5 个接口方法行、含 1 处注释误报（`Car`） |
-| 49 | — | 导出结构体字段 |
-| 24 | — | 导出接口方法 |
+| `NewIsolatedManager(ManagerOptions) (*DictManager, error)` | Isolated 模式的唯一入口 | 纯新增 |
+| `ManagerOptions{Config *Config; Enums map[string]map[string]string}` | 构造期声明式配置 | 纯新增 |
+| `m.RegisterDBTranslator / RegisterDictTableTranslator / RegisterDictTableTwoTranslator` | 实例级后端 | 纯新增 |
+| `m.RegisterEnum(name, map)` | 实例级枚举 | 纯新增 |
+| `m.SetConfig(*Config)` | 实例配置快照 | 纯新增 |
+| `m.ClearDB() / m.ClearDictTable() / m.ClearDictTableTwo()` | 实例级缓存失效 | 纯新增 |
+| `m.EnableCache(kind, bool)` | 实例级缓存开关 | 纯新增（也可只提供选项） |
+| `NewFrameworkWithManager(*Config, *DictManager)` | Framework 组合隔离实例 | 纯新增 |
+| `TranslateContext.Manager *DictManager` | 默认策略取 manager（D5） | 纯新增字段 |
 
-**建议基线**：v1.4.0 起用 **149 条声明 + 49 个字段 + 24 个接口方法** 作为 API 基线（197 与 137 这两个口径分别受"是否含测试标识符"和 go doc 排版影响，不适合机器比对）。复现脚本见附录。
+**不新增**：Engine/Resolver 抽象、`MergeConfig`、`Mode()` 查询（模式是构造期事实，不需要运行时查询 API）。
 
-### 5.2 行为兼容性（逐决策）
+### 5.3 行为兼容性矩阵
 
-| 决策 | API 签名 | 默认行为 | 需要 Owner 决策 |
-| --- | --- | --- | --- |
-| 1 运行时组件 | 不变 + **新增方法** | 不变（nil = 今天的行为） | 是（是否允许扩大 API） |
-| 2 包级 API 不动 | 不变 | 不变 | 否 |
-| 3 Framework 收敛 | 不变（`NewFramework(cfg)` 语义变化） | **变化**：`cfg.Cache`、`cfg.Extensions.Middlewares` 不再影响翻译 | 是 |
-| 4 配置覆盖 | 不变 + 新增构造入口 | 不变（默认全局） | 是（`SetConfig` 改拷贝属行为变更） |
-| 5 枚举实例化 | 不变 + 新增方法 | 不变 | 是 |
-| 6 缓存跟随后端 | 不变 | 不变 | 否 |
-| 修复 D1–D5 | 不变 | 若不修就是缺陷；修了才一致 | 否（建议直接修） |
+| 变更 | 影响 |
+| --- | --- |
+| D1/D4/D5 修复 | 不改签名；D5 会让"命名策略 + Framework"场景从"空结果"变为"正确结果"（缺陷修复） |
+| `NewDictManager()` | 行为不变（Legacy 绑定 = 今天的行为） |
+| 包级 API | 行为不变 |
+| `NewFramework(cfg)` | 行为不变（保留 `ClearCache` 语义、保留"翻译期用全局配置"的历史行为） |
+| `NewFrameworkWithManager` | 新增，不参与兼容 |
+| `DefaultTranslateStrategy.Translate` 直接调用 | 有 `ctx.Manager` 用它的 manager，否则回落 `defaultManager`（与今天一致） |
+| `SetConfig` | 语义不变（R1/R2 保持），只在文档中明确"完整替换 + 不得就地改" |
+| `f.cache` 删除 | 私有字段，无影响 |
 
-**关键提醒**：API 签名不变 ≠ 行为兼容。D2/D3 的修复（`SetConfig` 拷贝、注册不被覆盖）
-会改变"改完自动生效"的隐式约定，必须在 CHANGELOG 的"行为变更"里单独列出。
+### 5.4 待明确的行为细节（实施时用测试固定）
+
+1. Isolated 模式下 `dictTable:` 未注册后端 → 返回 `dictTable translator not registered`（与 Legacy 一致措辞）。
+2. Isolated 模式下枚举空集 → 沿用现有"enum not found"错误语义（不回落全局）。
+3. 实例级 `Clear*` 是否也清元数据缓存（`configCache`）？—— **不清**（元数据与后端无关）；只有注册翻译器/枚举才清。
+4. `FrameworkWithManager` 的 `ClearCache` 是否清预加载？—— 只清结果缓存命名空间；预加载数据显式 `f.Clear()`。
 
 ---
 
 ## 6. 迁移策略
 
-1. **不破坏默认路径**：所有实例化能力都是"新增可选入口"，`NewDictManager()` 行为不变，
-   包级 API 继续等价于"默认实例"。
-2. **先修缺陷，后加能力**：D1–D5 可以在不改架构的前提下以 PATCH 发布（v1.3.4），
-   让 v1.4.0 只承担架构变更，便于回归定位。
-3. **Framework 语义收敛单独一个 PATCH/MINOR**，并附带"迁移检查清单"：
-   - 用的是 `Framework.Translate` 还是 `manager.Translate`？
-   - 是否依赖 `cfg.Cache.TTL`？→ 改为 `SetConfig` 或实例配置
-   - 是否依赖 `f.config.Extensions.Middlewares`？→ 改为全局注册或实例中间件（若要新能力）
-4. **废弃而不是删除**：`Cache.Type`、`DBPoolSize`、`TranslatorFactories`、`Plugin.Execute`、
-   `TranslateOptions.BatchMode` 先标 Deprecated 并写明"未接入"，v2.0.0 再删。
-5. **兼容性验收**：以第 5.1 节的 149/49/24 基线做 `go doc` 机器比对；以 characterization 测试
-   （对当前"哪些是全局共享"的行为断言）作为"变更前 vs 变更后"的对照。
+1. **Legacy 零迁移**：默认路径、包级 API、`NewDictManager()`、`NewFramework(cfg)` 全部不变。
+2. **Isolated 纯新增**：需要隔离的项目改用 `NewIsolatedManager` + 实例级注册；
+   迁移检查清单：枚举来源、DB 后端、缓存开关/失效、配置覆盖、解包器。
+3. **不发布半成品**：配置快照、后端隔离、枚举隔离属于同一套能力，**随 v1.4.0 一次交付**，
+   不提供"只能隔离一部分"的中间版本。
+4. **死配置**：`Cache.Type`、`Performance.DBPoolSize`、`Extensions.TranslatorFactories`、
+   `Plugin.Execute`、`TranslateOptions.BatchMode` 只标 Deprecated 并写明"未接入"，**v1.x 不删除**。
+5. **兼容性验收**：`tools/apibaseline` 基线 diff 必须为空（除新增行）；`tests/audit` 的 Legacy
+   特征化测试必须全绿；Isolated 行为另建 `*_isolated_test.go`。
 
 ---
 
-## 7. 性能风险与专项验证方案
+## 7. 性能风险与验证方案（Legacy / Isolated 分别测）
 
-| 风险 | 影响估计 | 验证方案 |
+| 风险 | 估计 | 验证 |
 | --- | --- | --- |
-| runtime 组件 nil 检查（3 次指针解引用） | 内存字典路径每字段 <2ns（现有 ~100ns/op 的 2% 量级） | 现有 `BenchmarkTranslateSingle/Batch`，benchstat 交替采样，判据：p>0.05 且 Δ<5% |
-| 实例化后元数据不再跨实例共享 | 每实例首次访问多一次解析（微秒级，一次性） | 新增 `BenchmarkConfigCache` 的多实例变体（临时探针，不进仓库） |
-| 配置覆盖读取改为 `dm.cfg()` | 与 `GetConfig()` 同为 atomic load | 同上，判据同上 |
-| 枚举实例化后 translator 失效逻辑 | 仅在注册时发生 | 现有 `Test*Enum*` + 并发注册用例 |
-| 修复 D1/D2/D3 的 COW 拷贝 | 注册路径多一次小对象拷贝（启动期） | 现有注册相关测试；启动耗时不计入热路径 |
+| 配置读取改为 `cfg()` 间接调用 | 每次调用/每批一次，非每字段 | `BenchmarkTranslateSingle/Batch`（Legacy）+ Isolated 版；benchstat 交替采样 |
+| 显式绑定后多一次指针解引用（`lookups[i]`） | DB 路径才有，内存字典路径不变 | 同上 |
+| 解包器 COW（D1） | 注册路径多一次小拷贝 | 注册相关测试；启动期不计热路径 |
+| Isolated 元数据不共享 | 每实例首次访问多一次解析（µs 级、一次性） | 临时探针，不进仓库 |
+| 实例级缓存命名空间 | 与现状相同机制 | 现有 cache 测试 + 新矩阵 |
 
-**硬性判据**（与 v1.3.2/v1.3.3 一致）：`allocs/op` 不得增加；`sec/op` 在交替采样下
-不得出现 `p<0.05 且 Δ>5%` 的回退。达不到就回退该决策。
+**硬判据**：`allocs/op` 不得增加；`sec/op` 在交替采样下不得出现 `p<0.05 且 Δ>5%` 的回退；
+**Isolated 路径必须单独给出数字**（不能只证明 Legacy 无回退）。
+
+### 7.1 验收矩阵（12 项，落地为 `tests/audit/*_isolated_test.go`）
+
+| # | 场景 | 预期 |
+| --- | --- | --- |
+| 1 | A/B 注册同名枚举、不同值 | 各自返回自己的值 |
+| 2 | A/B 连接不同后端、相同查询键 | 不串用数据 |
+| 3 | A/B 共用同一个 `CustomCache` | 命名空间隔离 |
+| 4 | A 清空缓存 | B 不受影响 |
+| 5 | A 替换 DB 后端 | 旧请求不污染新后端缓存 |
+| 6 | A 改配置 | B 不受影响 |
+| 7 | Isolated 未注册后端 | 报错，不访问全局后端 |
+| 8 | 全局 `ResetConfig` | 不影响 Isolated 实例 |
+| 9 | 全局 `RegisterEnum` | 不影响 Isolated 实例 |
+| 10 | Framework 默认策略与普通路径 | 翻译行为一致（含 Parallel/SkipCache/Metadata/错误/指标一次） |
+| 11 | 旧调用方式（包级 / `NewDictManager` / `NewFramework(cfg)`） | 行为与 v1.3.3 一致（`tests/audit/behavior_test.go` 为证） |
+| 12 | 新实例并发注册与翻译 | `-race` 无报告 |
 
 ---
 
-## 8. 分阶段实施计划（建议顺序，非承诺）
+## 8. 实施计划
 
-| 阶段 | 内容 | 版本语义 | 前置条件 |
+| 阶段 | 版本 | 内容 | 门禁 |
 | --- | --- | --- | --- |
-| P0 | 修 D1（unwrapper COW）、D4（策略注册加锁）、D5（默认策略用所属 manager） | PATCH | 无（纯缺陷） |
-| P1 | 修 D2/D3（`SetConfig` 拷贝 + 注册合并策略）+ 文档行为变更 | PATCH（含行为变更说明） | Owner 确认"改后不自动生效"可接受 |
-| P2 | `DictManager` 增加可选 lookups / config 视图（决策 1、4、6） | MINOR | Owner 批准新增 API |
-| P3 | 枚举实例化（决策 5） | MINOR | P2 落地 |
-| P4 | `Framework` 收敛为纯门面（决策 3），删除 `f.cache` | MINOR（行为变更） | P2/P3 稳定 + 迁移文档 |
-| P5 | 观测补强：把指标移到 manager 层或明确"仅框架路径"（L7） | MINOR/文档 | 与 P4 一起 |
-| P6 | 补 `tests/integration/`（真实 DB）与 5 项未验证风险（U1–U5） | 工程 | 有真实需求 |
+| P0 | **v1.3.4** | 修 D1（解包器 COW）、D4（策略注册加锁）、D5（默认策略走完整路径）；补长期回归测试（race 探针转正） | `-race` 全绿；基线 diff 仅新增；Legacy 行为不变 |
+| P1 | v1.4.0 | 隔离契约落地：Legacy/Isolated 显式绑定、`ManagerOptions`、配置快照、初始化顺序 | 模式绑定无 nil 回落；单元 + race |
+| P2 | v1.4.0 | 实例化枚举、DB 后端、结果缓存、解包器、实例级 `Clear*`/`Enable*` | 矩阵 1–9 |
+| P3 | v1.4.0 | Framework 接入（`NewFrameworkWithManager`、默认策略统一路径、`ClearCache` 作用域） | 矩阵 10–11 |
+| P4 | v1.4.0 | 架构验收：矩阵 12、真实数据库验证、API 基线复核、Race/Fuzz/Benchmark（双路径） | 全部矩阵 + 性能判据 |
 
-顺序理由：P0 是纯 bug，先清干净；P1 决定"配置语义"，必须先有结论，否则 P2 的配置视图会返工；
-P2 是所有隔离能力的骨架；P3/P4 依赖它；P5/P6 可以并行。
+P0 与 P1–P4 分开发布：**P0 只修缺陷，不改契约**；v1.4.0 一次交付完整隔离能力。
 
 ---
 
-## 9. 需要 Owner 决策的事项
+## 9. 决策记录
 
-1. **是否允许新增公开 API**（`NewDictManagerWithOptions` / 实例级 `Register*On` 等）。
-   若不允许，实例隔离只能通过"包级单例换实现"（`SetBackend` 之类）实现，等于放弃多实例并存。
-2. **`SetConfig` 是否改为拷贝语义**（修 D2）。改：消除 race，但破坏"改完自动生效"；
-   不改：保持现状，必须把"不要就地改"写成显式约束，并接受 race 风险。
-3. **`Framework` 语义收敛是否可接受**（`NewFramework(cfg)` 的 cache/中间件不再影响翻译）。
-   可接受 → 按 P4 做；不可接受 → 需要维护"两套配置"的合并规则（复杂度显著上升）。
-4. **枚举是否需要真正的多租户隔离**（决策 5）。若业务上枚举天然全局，可只做 P2 不做 P3。
-5. **`Enable*Cache` / `Clear*Cache` 是否要实例级版本**（新增 API），还是保持"进程级开关"。
-6. **死配置的处理**：`Cache.Type`、`DBPoolSize`、`TranslatorFactories`、`Plugin.Execute`、
-   `BatchMode` —— 标记 Deprecated 后是否允许在 v2.0.0 删除。
-7. **v1.4.0 的版本语义**：若 P4 落地（Framework 行为变化），是否需要 MINOR，还是等 v2.0.0。
+### 9.1 Owner 已决策（本修订采纳）
 
----
-
-## 10. 明确不值得改造的部分
-
-| 项目 | 结论与理由 |
+| # | 决策 |
 | --- | --- |
-| 拆 `internal/` / 子包 | 已由 [ADR 0001](adr/0001-stay-single-package.md) 否决；缺少稳定边界，收益不足 |
-| 元数据跨实例共享（决策 7） | 解析成本一次性，收益 < 复杂度 |
-| `BatchQueryOptimizer` / `PreloadManager` / `PerformanceMonitor` | 职责清晰、有锁、无共享污染，保持现状 |
-| `table_config` 的 SQL 构建 | 表名/字段名来自开发者配置、值全部参数化；不需要为"防注入"重构（真正需要的是配置校验，属小改进） |
-| 内置脱敏格式表 | 只读、无状态，不需要实例化 |
-| 遍历与元数据的"通用引擎"抽象 | 翻译与脱敏的遍历已共享 `walk`，业务语义（错误策略、回填目标）本就不同；再抽象会造第二套引擎 |
-| 引入代码生成 / unsafe 优化反射 | 当前 ~100ns/次、0 分配，收益不足（见 [performance.md](performance.md)） |
-| `TranslateBatch` / `BatchTranslate` 两套入口合并 | 会破坏 API；两者差异（阈值来源）已在文档写清 |
-| `dictTableTwo` 的类型校验往返 | 是业务语义（类型表停用即视为无效），优化需缓存类型表，收益小、正确性风险大 |
-| 覆盖率门禁 | 运行间波动 1–2 条语句，作为门禁会误伤（见 [compatibility.md](compatibility.md)） |
+| 1 | 允许新增必要的公开 API，严格控制数量（见 §5.2 清单） |
+| 2 | 采用显式 Legacy / Isolated 两种模式，共用一套执行引擎；**禁止逐组件隐式回落全局** |
+| 3 | `NewDictManager()` 保持现有行为；新增独立实例构造入口，完整隔离枚举/后端/缓存/配置/注册表/解包器 |
+| 4 | `SetConfig` 保持历史契约；新实例采用配置快照语义；D2/D3 重新定性（R1/R2），不作 PATCH 缺陷 |
+| 5 | Framework 收敛为 Manager 门面，但**不丢失实例配置能力**；旧入口保持兼容 |
+| 6 | 独立实例必须支持实例级后端/枚举注册、缓存开关与失效；共享 `CustomCache` 时不得跨实例清理 |
+| 7 | D5 修复要求：默认策略不得绕过普通路径的选项、中间件、错误处理、指标语义 |
+| 8 | 死配置只标 Deprecated，v1.x 不删除 |
+| 9 | `TranslateOptions.Context` 是 Metadata（N1）；指标保留在 Framework（N2），不加热路径开销 |
+| 10 | API 基线用 AST/`go/types`（已落地），计数仅辅助 |
+| 11 | 探针作为可复现交付物；会触发 race 的独立归档、不进默认 CI |
+| 12 | 补完整验收矩阵；Legacy 与 Isolated 分别做性能与分配测量 |
+
+### 9.2 仍需 Owner/实现阶段确认的细节（不阻塞 P0）
+
+1. 新增 API 的**命名与形态**：`NewIsolatedManager(ManagerOptions)` vs
+   `NewDictManager(WithIsolation()...)`（选项式）。建议前者（显式、两个模式入口对称）。
+2. `m.EnableCache(kind, bool)` 是否需要，或只保留构造期选项。
+3. 是否为 `Framework` 暴露 `Manager()` 访问器（便于用户在 Isolated 下注册）。
+4. v1.4.0 是否顺带把 `Register*` 的"实例级"形态统一命名（`RegisterDictTableTranslator` 与
+   `m.RegisterDictTableTranslator` 同名方法，方法集扩张是否可接受）。
 
 ---
 
-## 附录 A · 复现方法
+## 10. 明确不值得改造
 
-**环境**：`main@798e511`（v1.3.3），Go 1.27，Apple M5。探针跑在 `git worktree` 里，未提交。
+| 项目 | 结论 |
+| --- | --- |
+| 拆 `internal/` / 子包 | 见 [ADR 0001](adr/0001-stay-single-package.md)：缺少稳定边界 |
+| 元数据跨实例共享 | 解析一次性，收益 < 复杂度 |
+| `BatchQueryOptimizer` / `PreloadManager` / `PerformanceMonitor` | 职责清晰、有锁，保持现状 |
+| `table_config` SQL 构建 | 表名/字段名来自开发者配置、值已参数化；需要的是配置校验，不是重构 |
+| 内置脱敏格式表 | 只读无状态，无需实例化 |
+| 翻译与脱敏的"统一遍历引擎"抽象 | 已共享 `walk`；业务语义不同，再抽象=第二套引擎 |
+| 代码生成 / unsafe 优化反射 | ~100ns/次、0 分配，收益不足（见 [performance.md](performance.md)） |
+| 合并 `TranslateBatch` / `BatchTranslate` | 破坏 API；阈值差异已文档化 |
+| `dictTableTwo` 类型校验往返 | 业务语义需要；缓存类型表风险大于收益 |
+| 覆盖率门禁 | 运行间波动 1–2 条语句（见 [compatibility.md](compatibility.md)） |
+| `Framework` 指标的全局化 | N2：热路径不承担观测开销 |
+
+---
+
+## 附录 A · 探针交付物（可复现）
+
+| 文件 | 内容 | 是否进 CI |
+| --- | --- | --- |
+| `tests/audit/behavior_test.go` | 12 个 Legacy 行为特征化测试（字典隔离、枚举共享、后端单例与 last-write-wins、包级 Clear 波及全局、配置全局、`SetConfig` 替换语义、Framework 双配置源、`ClearCache` 作用域、指标范围、`TranslateOptions.Context`=Metadata、`WithContext` 可取消、D5 缺陷特征化） | ✅ 默认执行 |
+| `tests/audit/race_probe_test.go` | 3 个 race 探针（D1、D4、R1） | ❌ `//go:build auditrace`，需显式 `-tags auditrace -race` |
 
 ```bash
-git worktree add /tmp/audit main
-cd /tmp/audit
-# 把下文探针写入 audit_probe_test.go
-go test -run 'TestAuditA(1|2|3|4|5|7|10|13|14|15)' -v .   # 行为观察（-v 看 t.Logf）
-go test -race -run 'TestAuditA(6|8|9)' -count=1 .        # 三个确认的 race
+# 行为特征化（默认 CI 也会跑）
+go test -count=1 ./tests/audit/
+
+# 会触发 race 的探针（v1.3.4 修复后应干净通过，可考虑转正）
+go test -tags auditrace -race -count=1 -run TestRace ./tests/audit/
+go test -tags auditrace -race -count=1 -run TestRisk ./tests/audit/
 ```
 
-**探针要点**（完整代码可按此复述）：
+当前结果（v1.3.3）：`auditrace` 下 3 个用例共报 5 处 `DATA RACE`，与 §3.1/§3.2 的定性一致。
 
-| 编号 | 断言 |
-| --- | --- |
-| A1 | A 实例注册的字典，B 实例翻译不出来 → 字典实例级 |
-| A2 | 包级 `RegisterEnum` 后，两个实例都能翻译 → 枚举全局 |
-| A3 | A 翻译后 B 翻译同一 key 不查库；包级 `ClearDictTableCache` 让 B 重新查 → 后端与缓存全局 |
-| A4 | 全局 `MaxEntries=1` 让另一个实例也频繁回源 → 配置全局 |
-| A5 | Framework 自带中间件 0 次调用、全局中间件 1 次；`PreloadDicts` 读 `f.config` → 双配置源 |
-| A6 | `SetConfig(&cfg)` 后改 `cfg.Cache.TTL` 与 `GetConfig()` 并发 → race |
-| A7 | Framework 注册字典 + 命名策略 → 翻译结果为空（走了 `defaultManager`） |
-| A8 | `StrategyManager` 注册与读取并发 → race |
-| A9 | `RegisterUnWrapper` 与 `Translate` 并发 → race |
-| A10 | 包级 `Translate` 不产生指标 |
-| A13 | `RegisterMiddleware` 后 `SetConfig(旧快照)` → 中间件数量回 0（丢失更新） |
-| A14 | `Framework.ClearCache()` 后同 key 仍命中 → 不触及结果缓存 |
-| A15 | 已取消的 ctx 不影响翻译（`TranslateOptions` 无 ctx 字段） |
-
-## 附录 B · API 基线脚本
+## 附录 B · API 基线用法
 
 ```bash
-# 生产导出声明的唯一名字（121）
-grep -ho '^\(func\|type\|var\|const\) [A-Z][A-Za-z0-9_]*' *.go | grep -v _test | sort -u | wc -l
-
-# 顶层声明 + 方法（149）
-python3 - <<'PY'
-import glob,re
-src=''.join(open(f).read() for f in glob.glob('*.go') if not f.endswith('_test.go'))
-top=len(re.findall(r'(?m)^(func|type|var|const) [A-Z]', src))
-meth=len(re.findall(r'(?m)^func \([^)]+\) [A-Z]', src))
-print('顶层', top, '方法', meth, '合计', top+meth)
-PY
+go run ./tools/apibaseline -dir . > /tmp/api.txt
+diff -u tools/apibaseline/baseline-v1.3.3.txt /tmp/api.txt   # 期望：仅新增行
 ```
+
+工具自测（已在临时副本验证）：新增结构体字段、把函数改为变参，均被精确检出，其余行零噪音。
+
+## 附录 C · 审计方法说明
+
+- 审计对象：`main@798e511`（v1.3.3），Go 1.27，Apple M5。
+- 探针初版跑在临时 worktree，现已固化为 `tests/audit/`（见附录 A）。
+- 证据分级：**已确认**（探针或 `-race` 复现）＞**源码可读事实**（附行号）＞**推断**（未标注即推断）。
+- 本轮未验证项：§3.5 的 5 条（U1–U5），需在 P4 前专项验证。
