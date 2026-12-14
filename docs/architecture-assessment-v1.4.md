@@ -100,9 +100,10 @@
 分类：**D** 确认缺陷（v1.3.4 修）· **R** API 设计缺陷/历史兼容风险（v1.4.0 用新契约解决，旧接口保持）·
 **L** 架构限制（v1.4.0 目标）· **N** 设计选择（不是缺陷）· **U** 未验证风险。
 
-### 3.1 D 类：确认缺陷（PATCH 修复，v1.3.4）
+### 3.1 D 类：确认缺陷（PATCH 修复，v1.3.4 —— **已在 `fix/v1.3.4-defects` 修复**）
 
 **D1 · `RegisterUnWrapper` 与翻译并发会 race**
+- 状态：**v1.3.4 已修复**（并发探针已转正为默认 CI：`tests/audit/race_test.go`）
 - 位置 `unwrapper.go:22`（`defaultManager.unwrappers = append(...)`），`translate.go` 的 `tryUnwrap` 遍历同一 slice。
 - 证据：`tests/audit/race_probe_test.go::TestRaceD1UnwrapperRegistration`（`-tags auditrace -race`）。
 - 定性：**库缺陷**。包文档承诺 "All functions are safe for concurrent use; the registry is copy-on-write"，
@@ -110,11 +111,13 @@
 - 修法：`unwrappers` 改成 `atomic.Pointer[[]UnWrapper]`（或与 registry 合并），注册时 COW，读路径原子 Load。
 
 **D4 · `StrategyManager` 无并发保护**
+- 状态：**v1.3.4 已修复**（并发探针已转正为默认 CI：`tests/audit/race_test.go`）
 - 位置 `strategy.go:26-48`；`Framework.Strategies` 是公开字段。
 - 证据：`TestRaceD4StrategyManagerRegistration`。
 - 修法：`RWMutex` 或 COW 快照（与 registry 风格一致）。
 
 **D5 · `DefaultTranslateStrategy` 绕过所属 manager，且自成一条不完整路径**
+- 状态：**v1.3.4 已修复**（并发探针已转正为默认 CI：`tests/audit/race_test.go`）
 - 位置 `strategy.go:50-61`（直接 `defaultManager.Translate`）。
 - 证据：`tests/audit/behavior_test.go::TestDefaultStrategyUsesFrameworkManager` /
   `TestDefaultStrategyHonorsParallelOption` / `TestDefaultStrategyHonorsSkipCacheOption`
@@ -458,6 +461,9 @@ nil 输入、错误返回形态、以及在 Legacy 实例上调用实例级方�
 ---
 
 ## 附录 A · 探针交付物（可复现）
+
+> v1.3.4 起：D1/D4 探针已转正（`tests/audit/race_test.go`，默认 CI 执行）；
+> R1 风险探针保留在 `tests/audit/risk_test.go`（`auditrace` 标签）。
 
 | 文件 | 内容 | 是否进 CI |
 | --- | --- | --- |

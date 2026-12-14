@@ -11,7 +11,7 @@ import (
 type DictManager struct {
 	reg             atomic.Pointer[registry]       // 字典 / 翻译器注册表（写时复制，读路径无锁）
 	regWrite        sync.Mutex                     // 串行化注册表写者
-	unwrappers      []UnWrapper                    // 包装类型解包器
+	unwrappers      atomic.Pointer[[]UnWrapper]    // 包装类型解包器（写时复制，读路径无锁）
 	configCache     map[reflect.Type]*structConfig // 配置缓存
 	configMutex     sync.RWMutex                   // 配置缓存互斥锁
 	maskConfigCache map[reflect.Type]*maskConfig   // 脱敏配置缓存（独立于翻译配置）
@@ -66,7 +66,6 @@ func (dm *DictManager) updateReg(fn func(*registry)) {
 // 注意：DB / 字典表翻译的结果缓存仍是进程级的（围绕用户注册的后端），不随管理器隔离。
 func NewDictManager() *DictManager {
 	return &DictManager{
-		unwrappers:      make([]UnWrapper, 0),
 		configCache:     make(map[reflect.Type]*structConfig),
 		maskConfigCache: make(map[reflect.Type]*maskConfig),
 	}

@@ -11,6 +11,7 @@ package audit
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
 
@@ -349,23 +350,97 @@ func TestLegacyWithContextCancels(t *testing.T) {
 	}
 }
 
-// D5 特征化：命名默认策略走的是 defaultManager，而不是 Framework 自己的 manager。
-// ⚠️ 这是已知缺陷：v1.3.4 修复后本断言需要反转（应翻译出 "启用"）。
-func TestKnownDefectD5_DefaultStrategyUsesGlobalManager(t *testing.T) {
-	// 用一个只注册在 f.manager 上的字典名，避免 defaultManager 恰好也有同名条目
+// D5 回归（v1.3.4 修复）：命名默认策略必须走 Framework 自己的 manager，
+// 并且与普通翻译路径共享同一套语义（中间件 / 选项 / 错误 / 指标一次）。
+func TestDefaultStrategyUsesFrameworkManager(t *testing.T) {
+	// 只注册在 f.manager 上的字典名：若仍走 defaultManager，结果会是空
 	type d5Row struct {
 		Code     string `dict:"audit_d5_only_on_framework" dictField:"CodeName"`
 		CodeName string
 	}
+	var middlewareCalls int64
+	cfg := *dict.GetConfig()
+	cfg.Extensions.Middlewares = []dict.Middleware{mwFunc(func(ctx *dict.TranslateContext) {
+		atomic.AddInt64(&middlewareCalls, 1)
+		if ctx.Metadata["trace_id"] != "t-d5" { // 选项必须继续生效
+			t.Errorf("Metadata 未传到中间件: %#v", ctx.Metadata)
+		}
+	})}
+	dict.SetConfig(&cfg)
+	t.Cleanup(func() {
+		c := *dict.GetConfig()
+		c.Extensions.Middlewares = nil
+		dict.SetConfig(&c)
+	})
+
 	f := dict.NewFramework(nil)
 	f.RegisterDict("audit_d5_only_on_framework", map[string]string{"1": "启用"})
 	f.Strategies.SetDefaultStrategy(&dict.DefaultTranslateStrategy{})
 
 	r := &d5Row{Code: "1"}
-	if err := f.Translate(r, &dict.TranslateOptions{Strategy: "any"}); err != nil {
+	err := f.Translate(r, &dict.TranslateOptions{
+		Strategy: "any", // 解析到上面的内置默认策略
+		Context:  map[string]any{"trace_id": "t-d5"},
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if r.CodeName != "" {
-		t.Fatalf("D5 已修复？命名策略不应再绕过 f.manager；当前=%q", r.CodeName)
+	if r.CodeName != "启用" {
+		t.Fatalf("命名默认策略应使用 f.manager 的字典，得到 %q", r.CodeName)
 	}
+	if atomic.LoadInt64(&middlewareCalls) != 1 {
+		t.Fatalf("中间件应如同普通路径被执行一次，实际 %d", middlewareCalls)
+	}
+	if m := f.GetMetrics()["translate"]; m == nil || m.Count != 1 {
+		t.Fatalf("指标应只记录一次: %+v", m)
+	}
+}
+
+// D5 回归：默认策略路径上的翻译器错误必须正常返回（不能被策略层吞掉）。
+func TestDefaultStrategyPropagatesErrors(t *testing.T) {
+	boom := errors.New("boom")
+	f := dict.NewFramework(nil)
+	type row struct {
+		Code     string `translate:"audit_d5_boom" dictField:"CodeName"`
+		CodeName string
+	}
+	f.RegisterTranslator("audit_d5_boom", dict.TranslatorFunc(func(any, string, string) (string, error) {
+		return "", boom
+	}))
+	f.Strategies.SetDefaultStrategy(&dict.DefaultTranslateStrategy{})
+
+	err := f.Translate(&row{Code: "1"}, &dict.TranslateOptions{Strategy: "any"})
+	if !errors.Is(err, boom) {
+		t.Fatalf("错误应原样返回，得到 %v", err)
+	}
+}
+
+// D5 回归：自定义策略仍保留扩展语义（用户自己决定翻译什么）。
+func TestCustomStrategyKeepsExtensionSemantics(t *testing.T) {
+	f := dict.NewFramework(nil)
+	f.Strategies.RegisterStrategy(customStrategy{})
+	r := &customRow{Code: "1"}
+	if err := f.Translate(r, &dict.TranslateOptions{Strategy: "custom-audit"}); err != nil {
+		t.Fatal(err)
+	}
+	if r.CodeName != "custom:1" {
+		t.Fatalf("自定义策略应完全接管: %q", r.CodeName)
+	}
+}
+
+type customRow struct {
+	Code     string `dict:"audit_custom_strategy" dictField:"CodeName"`
+	CodeName string
+}
+
+type customStrategy struct{}
+
+func (customStrategy) Name() string { return "custom-audit" }
+
+func (customStrategy) Translate(ctx *dict.TranslateContext) error {
+	if r, ok := ctx.SourceValue.(*customRow); ok {
+		r.CodeName = "custom:" + r.Code
+		ctx.Result = r.CodeName
+	}
+	return nil
 }
