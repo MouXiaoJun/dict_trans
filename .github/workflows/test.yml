@@ -91,3 +91,52 @@ jobs:
       # macOS/Windows 上不启用 -race：race 检测器需要可用的 C 工具链，
       # 这里只验证"能不能编译并正确翻译"，race 由 ubuntu job 负责。
       run: go test -count=1 ./
+
+  mysql-integration:
+    name: MySQL integration (8.4)
+    runs-on: ubuntu-latest
+
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: integration-test
+          MYSQL_DATABASE: dict_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h localhost"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - uses: actions/setup-go@v4
+      with:
+        go-version: 'stable'
+        cache-dependency-path: tests/integration/go.sum
+
+    - name: MySQL integration tests
+      working-directory: tests/integration
+      env:
+        DICT_TRANS_MYSQL_DSN: "root:integration-test@tcp(127.0.0.1:3306)/dict_test?parseTime=true"
+        DICT_TRANS_MYSQL_REQUIRE: "1"
+      run: go test -tags integration -count=1 -v -race ./...
+
+  soak:
+    name: Soak (5m, race)
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - uses: actions/setup-go@v4
+      with:
+        go-version: 'stable'
+
+    - name: Concurrent soak
+      env:
+        DICT_TRANS_SOAK: 5m
+      run: go test -race -timeout 15m -run TestSoak -v ./tests/audit/

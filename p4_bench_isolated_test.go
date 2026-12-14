@@ -32,9 +32,14 @@ func p4IsoRows(n int) []p4Row {
 	return rows
 }
 
+// p4SkipCache 复用同一个 SkipCache 选项对象（测"未命中查询"而不含清理开销）。
+var p4SkipCache = &TranslateOptions{SkipCache: true}
+
 func BenchmarkP4IsolatedMemory(b *testing.B) {
 	m, _ := p4Isolated(b)
 	rows := p4IsoRows(1)
+	_ = m.Translate(&rows)
+	p4Assert(b, &rows[0])
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		_ = m.Translate(&rows)
@@ -45,6 +50,11 @@ func BenchmarkP4IsolatedMemory(b *testing.B) {
 func BenchmarkP4IsolatedNested(b *testing.B) {
 	m, _ := p4Isolated(b)
 	r := p4Row{Status: "1", Sex: "1", Pri: "h", Nest: &p4Nested{Code: "1"}}
+	_ = m.Translate(&r)
+	p4Assert(b, &r)
+	if r.Nest.CodeName != "男" {
+		b.Fatalf("嵌套字段未翻译: %q", r.Nest.CodeName)
+	}
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		_ = m.Translate(&r)
@@ -63,8 +73,27 @@ func BenchmarkP4IsolatedDBHit(b *testing.B) {
 }
 
 func BenchmarkP4IsolatedDBMiss(b *testing.B) {
-	m, _ := p4Isolated(b)
+	m, be := p4Isolated(b)
 	r := &p4TableRow{Sex: "1"}
+	if err := m.TranslateWithOptions(r, p4SkipCache); err != nil {
+		b.Fatal(err)
+	}
+	if be.single == 0 {
+		b.Fatal("未命中路径未生效")
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = m.TranslateWithOptions(r, p4SkipCache)
+	}
+}
+
+func BenchmarkP4IsolatedClearAndTranslate(b *testing.B) {
+	m, be := p4Isolated(b)
+	r := &p4TableRow{Sex: "1"}
+	_ = m.Translate(r)
+	if be.single == 0 {
+		b.Fatal("预热失败")
+	}
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		m.ClearDictTableCache()
@@ -92,6 +121,10 @@ func BenchmarkP4IsolatedFramework(b *testing.B) {
 		b.Fatal(err)
 	}
 	r := &p4Row{Status: "1", Sex: "1", Pri: "h", Nest: &p4Nested{Code: "1"}}
+	if err := f.Translate(r); err != nil {
+		b.Fatal(err)
+	}
+	p4Assert(b, r)
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		_ = f.Translate(r)

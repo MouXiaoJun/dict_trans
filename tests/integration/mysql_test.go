@@ -56,6 +56,10 @@ func openDB(t *testing.T) *sql.DB {
 	t.Helper()
 	dsn := os.Getenv("DICT_TRANS_MYSQL_DSN")
 	if dsn == "" {
+		// CI 门禁：设置了 DICT_TRANS_MYSQL_REQUIRE 时必须真跑，不得静默 skip
+		if os.Getenv("DICT_TRANS_MYSQL_REQUIRE") == "1" {
+			t.Fatal("DICT_TRANS_MYSQL_REQUIRE=1 但未提供 DICT_TRANS_MYSQL_DSN")
+		}
 		t.Skip("未设置 DICT_TRANS_MYSQL_DSN，跳过 MySQL 集成测试")
 	}
 	db, err := sql.Open("mysql", dsn)
@@ -71,6 +75,12 @@ func openDB(t *testing.T) *sql.DB {
 
 func setupData(t *testing.T, db *sql.DB) {
 	t.Helper()
+	// 可重复初始化：先删表再建表，避免第二个用例遇到 "Table already exists"。
+	for _, tbl := range []string{tblDict, tblDictType, tblDictData, tblUser} {
+		if _, err := db.Exec("DROP TABLE IF EXISTS " + tbl); err != nil {
+			t.Fatalf("drop %s: %v", tbl, err)
+		}
+	}
 	for _, stmt := range splitStatements(dictTypesDDL) {
 		if _, err := db.Exec(stmt); err != nil {
 			t.Fatalf("ddl: %v\n%s", err, stmt)
@@ -85,6 +95,8 @@ func setupData(t *testing.T, db *sql.DB) {
 	exec("UPDATE p4_sys_dict SET status='0' WHERE dict_key='9'")
 	exec("INSERT IGNORE INTO p4_sys_dict_type (dict_type_code, dict_type_name) VALUES ('user_status','用户状态'),('disabled_type','停用类型')")
 	exec("UPDATE p4_sys_dict_type SET status='0' WHERE dict_type_code='disabled_type'")
+	// 停用类型下**确实有数据行**：用它们验证"类型停用"的过滤真的生效，而不是因为没数据才翻译不出来
+	exec("INSERT IGNORE INTO p4_sys_dict_data (dict_type_code, dict_key, dict_value) VALUES ('disabled_type','1','不该被翻译')")
 	exec("INSERT IGNORE INTO p4_sys_dict_data (dict_type_code, dict_key, dict_value) VALUES ('user_status','1','启用'),('user_status','0','禁用')")
 	exec("INSERT IGNORE INTO p4_user (id, name) VALUES (1,'张三'),(2,'李四')")
 }
@@ -215,6 +227,14 @@ func TestMySQLTwoTableDict(t *testing.T) {
 	if d.StatusName != "" {
 		t.Fatalf("停用类型不应翻译: %q", d.StatusName)
 	}
+	// 直接查数据表确认"有数据但被类型表过滤"
+	var n int
+	if err := db.QueryRow("SELECT COUNT(1) FROM p4_sys_dict_data WHERE dict_type_code='disabled_type'").Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n == 0 {
+		t.Fatal("测试数据缺少停用类型的数据行，无法证明过滤生效")
+	}
 }
 
 func TestMySQLDBTranslator(t *testing.T) {
@@ -238,5 +258,26 @@ func TestMySQLDBTranslator(t *testing.T) {
 	}
 	if r.UName != "张三" {
 		t.Fatalf("db 翻译: %q", r.UName)
+	}
+
+	// 批量（DBBatchTranslator）：一次 IN 查询
+	rows := make([]row, 2)
+	rows[0].UID, rows[1].UID = "1", "2"
+	if err := m.Translate(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if rows[0].UName != "张三" || rows[1].UName != "李四" {
+		t.Fatalf("db 批量: %q / %q", rows[0].UName, rows[1].UName)
+	}
+
+	// Context 路径（DBContextTranslator）：用真实 ctx 走一次
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	single := &row{UID: "2"}
+	if err := m.TranslateWith(single, dict.WithContext(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	if single.UName != "李四" {
+		t.Fatalf("db ctx 路径: %q", single.UName)
 	}
 }

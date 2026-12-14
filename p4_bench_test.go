@@ -62,6 +62,14 @@ func p4Register(m *DictManager) *p4Backend {
 	return be
 }
 
+// p4Assert 在开始计时**之前**校验真正完成了翻译，避免"空跑更快"的假基准。
+func p4Assert(b *testing.B, r *p4Row) {
+	b.Helper()
+	if r.StatusName != "启用" || r.SexName != "男" || r.PriName != "高" {
+		b.Fatalf("基准数据不正确: status=%q sex=%q pri=%q", r.StatusName, r.SexName, r.PriName)
+	}
+}
+
 func p4Rows(n int) []p4Row {
 	rows := make([]p4Row, n)
 	for i := range rows {
@@ -76,6 +84,8 @@ func BenchmarkP4LegacyMemory(b *testing.B) {
 	m := NewDictManager()
 	p4Register(m)
 	rows := p4Rows(1)
+	_ = m.Translate(&rows)
+	p4Assert(b, &rows[0])
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		_ = m.Translate(&rows)
@@ -87,6 +97,11 @@ func BenchmarkP4LegacyNested(b *testing.B) {
 	m := NewDictManager()
 	p4Register(m)
 	r := p4Row{Status: "1", Sex: "1", Pri: "h", Nest: &p4Nested{Code: "1"}}
+	_ = m.Translate(&r)
+	p4Assert(b, &r)
+	if r.Nest.CodeName != "男" {
+		b.Fatalf("嵌套字段未翻译: %q", r.Nest.CodeName)
+	}
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		_ = m.Translate(&r)
@@ -105,14 +120,35 @@ func BenchmarkP4LegacyDBHit(b *testing.B) {
 	}
 }
 
+// DB 未命中（不含清理开销）：用 SkipCache 强制每次回源。
 func BenchmarkP4LegacyDBMiss(b *testing.B) {
 	m := NewDictManager()
 	be := p4Register(m)
 	r := &p4TableRow{Sex: "1"}
+	if err := m.TranslateWithOptions(r, &TranslateOptions{SkipCache: true}); err != nil {
+		b.Fatal(err)
+	}
+	if r.SexName != "男" || be.single == 0 {
+		b.Fatalf("未命中路径未生效: %q single=%d", r.SexName, be.single)
+	}
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		be.single = 0
-		ClearDictTableCache() // 强制未命中
+		_ = m.TranslateWithOptions(r, &TranslateOptions{SkipCache: true})
+	}
+}
+
+// 单独的"缓存失效"开销（Clear + 一次翻译），与未命中查询分开报。
+func BenchmarkP4LegacyClearAndTranslate(b *testing.B) {
+	m := NewDictManager()
+	be := p4Register(m)
+	r := &p4TableRow{Sex: "1"}
+	_ = m.Translate(r)
+	if be.single == 0 {
+		b.Fatal("预热失败")
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		ClearDictTableCache()
 		_ = m.Translate(r)
 	}
 }
@@ -132,10 +168,16 @@ func BenchmarkP4LegacyPrefetch(b *testing.B) {
 }
 
 func BenchmarkP4LegacyFramework(b *testing.B) {
-	be := p4Register(NewDictManager())
+	be := p4Register(NewDictManager()) // 包级后端 + 枚举（Legacy Framework 的 manager 共享它们）
 	f := NewFramework(nil)
-	f.RegisterDict("p4_status", map[string]string{"1": "启用"})
+	// Framework 自带的 manager 也要注册与其它基准**完全相同**的字典
+	f.RegisterDict("p4_status", map[string]string{"1": "启用", "0": "禁用"})
+	f.RegisterDict("p4_sex", map[string]string{"1": "男", "2": "女"})
 	r := &p4Row{Status: "1", Sex: "1", Pri: "h", Nest: &p4Nested{Code: "1"}}
+	if err := f.Translate(r); err != nil {
+		b.Fatal(err)
+	}
+	p4Assert(b, r)
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		_ = f.Translate(r)
