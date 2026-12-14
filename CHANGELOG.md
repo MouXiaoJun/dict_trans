@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased] — v1.4.0
+## [Unreleased] — v1.4.0（发布候选）
 
 ### Added
 
@@ -69,6 +69,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `tests/audit/p3_framework_test.go`：构造校验、Init 读 manager 配置、插件拿到 Custom 副本、
   快照所有权（后端改数据不影响已发布快照）、失败保留旧快照、不支持预加载的两种错误、
   ClearCache 作用域（Isolated 不触共享存储 / Legacy 清空）、命名默认策略 + 指标一次。
+
+### Added — P5 发布候选
+
+- `docs/migration-v1.4.md`（迁移指南）、`docs/release-notes-v1.4.0.md`（发布说明草稿）、
+  `docs/p5-release-candidate-report.md`（发布候选验收报告）。
+- `examples/isolated/`：多租户隔离示例（两个实例互不干扰、包级注册不污染、Framework 组合、
+  拒绝 nil/零值 manager）。
+- `docs/compatibility.md` 增加**性能门禁规则**（三方对照 / 分组采样 / 重测规则 / 未验证口径）
+  与**隔离契约**（作用域、缓存清理边界、TTL=0 生命周期）。
 
 ### Notes（P2）
 

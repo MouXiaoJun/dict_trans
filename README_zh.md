@@ -617,6 +617,8 @@ go run main.go
 | [docs/roadmap.md](docs/roadmap.md) | 非承诺的路线图与待评估事项 |
 | [docs/architecture-assessment-v1.4.md](docs/architecture-assessment-v1.4.md) | v1.4.0 架构可行性评估：状态所有权、缺陷清单、目标架构、兼容性与迁移 |
 | [docs/api-contract-v1.4.md](docs/api-contract-v1.4.md) | v1.4.0 公开 API 契约（设计稿：模式、构造、注册、配置、缓存、错误与并发语义） |
+| [docs/migration-v1.4.md](docs/migration-v1.4.md) | v1.4.0 迁移指南（Legacy 零迁移 / Isolated 步骤与检查清单） |
+| [docs/release-notes-v1.4.0.md](docs/release-notes-v1.4.0.md) | v1.4.0 发布说明（候选） |
 | [docs/adr/](docs/adr/) | 架构决策记录（ADR） |
 
 ## License
