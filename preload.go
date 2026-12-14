@@ -41,6 +41,13 @@ func (p *PreloadManager) Preload(dictType string, loader func() (map[string]stri
 	return nil
 }
 
+// publish 直接发布一份已加载好的快照（不调用 loader，由调用方负责数据所有权）。
+func (p *PreloadManager) publish(dictType string, data map[string]string) {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	p.preloaded[dictType] = data
+}
+
 // Get 获取预加载的数据
 func (p *PreloadManager) Get(dictType, key string) (string, bool) {
 	p.mutex.RLock()
