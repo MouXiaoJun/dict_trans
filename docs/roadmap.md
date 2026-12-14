@@ -15,11 +15,37 @@
 - 测试命名治理，文档归入 `docs/`，新增 architecture / compatibility / roadmap + ADR
 - 约束：公开 API 与行为零变化
 
+## v1.4.0 评估（已修订为 rev2，不实施）
+
+评估：[architecture-assessment-v1.4.md](architecture-assessment-v1.4.md)（rev2，
+采用 **Legacy / Isolated 两种显式模式**，共用一套执行引擎）。
+决策：[adr/0002-runtime-state-ownership.md](adr/0002-runtime-state-ownership.md)（状态：提议，待 Owner 审批）。
+
+结论要点：
+
+- `DictManager` 是运行时状态（枚举 / DB 后端 / 结果缓存 / 配置视图）的唯一所有者；
+  模式在构造时**显式绑定**，禁止逐组件回落全局。
+- 包级 API 保持 `defaultManager` 的薄委托；`Framework` 不再持有翻译期配置，
+  配置归它组合的 manager。
+- 3 个确认缺陷（D1 解包器竞态、D4 策略注册无锁、D5 默认策略绕过 manager）进 **v1.3.4**；
+  D2/D3 重新定性为 API 设计缺陷/历史兼容风险（R1/R2），由 v1.4.0 的 Isolated 快照语义解决。
+- 探针已固化为 `tests/audit/`（race 部分用 `auditrace` 构建标签隔离）；
+  API 基线用 `tools/apibaseline`（AST + go/types）做机器比对。
+
+## 版本路线
+
+| 版本 | 定位 | 状态 |
+| --- | --- | --- |
+| v1.3.4 | 仅修 D1/D4/D5（PATCH，不改契约） | PR #3 · 复审整改 |
+| v1.4.0 | 完整实例隔离：Legacy/Isolated 模式、配置所有权、Framework 兼容接入、统一执行语义 | 评估 rev3 · [API 契约设计稿](api-contract-v1.4.md) · ADR 0002 待批 |
+| v1.5.0 | 业务能力扩展与生态集成（按需） | 未规划 |
+| v2.0.0 | 清理历史契约（死配置、可能的破坏性调整） | 暂不启动 |
+
 ## 待评估（无排期）
 
 以下按“需要先回答的问题”列出，先说清边界再动手。
 
-### A. 实例隔离补全（原提议 v1.4.0 的一部分）
+### A. 实例隔离补全（已并入上面的 v1.4.0 评估）
 
 现状：`NewDictManager()` 只隔离字典/自定义翻译器/脱敏格式；枚举、DB 后端与结果缓存、
 全局配置都是进程级共享（见 [architecture.md §5](architecture.md#5-并发模型)）。
