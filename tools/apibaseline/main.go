@@ -1,15 +1,21 @@
-// Command apibaseline 打印一个 Go package 的结构化公开 API 基线（stdlib only）。
+// Command apibaseline 打印一个 Go package 的结构化公开 API 基线（只用标准库）。
 //
 // 用途：v1.4.0 的兼容性验收。它用 go/ast + go/types 做类型检查，输出可机器 diff 的
-// 单行条目（函数签名、类型底层、结构体导出字段、接口方法、泛型约束），
-// 而不是依赖 go doc 的排版或符号计数。
+// 单行条目，覆盖：
+//
+//	func        参数/返回值（含变参）、泛型约束
+//	type        别名 vs 定义类型、底层类型、泛型约束
+//	struct      导出字段（含 struct tag）与字段类型
+//	interface   嵌入的接口 + 完整方法集（不只显式方法）
+//	method      值接收者与指针接收者分别标注
+//	const/var   类型；常量额外输出值
+//
+// 类型身份用**包路径**限定（如 *database/sql.DB），避免不同包的同名类型被混为一谈。
 //
 // 用法：
 //
 //	go run ./tools/apibaseline -dir . > /tmp/api.txt
 //	diff -u tools/apibaseline/baseline-v1.3.3.txt /tmp/api.txt
-//
-// 退出码：0 表示输出成功（不代表与基线一致，diff 由调用方做）。
 package main
 
 import (
@@ -24,6 +30,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -41,6 +48,7 @@ func main() {
 	}
 }
 
+// surface 返回按字典序排序、去重的 API 描述行。
 func surface(dir string) ([]string, error) {
 	abs, err := filepath.Abs(dir)
 	if err != nil {
@@ -51,7 +59,7 @@ func surface(dir string) ([]string, error) {
 		return nil, err
 	}
 	fset := token.NewFileSet()
-	var files []*ast.File
+	files := make([]*ast.File, 0, len(bp.GoFiles))
 	for _, name := range bp.GoFiles {
 		f, err := parser.ParseFile(fset, filepath.Join(abs, name), nil, parser.SkipObjectResolution)
 		if err != nil {
@@ -67,13 +75,12 @@ func surface(dir string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	return describe(pkg), nil
+}
 
-	qual := func(p *types.Package) string {
-		if p == pkg {
-			return ""
-		}
-		return p.Name()
-	}
+// describe 把类型检查结果转成排序后的描述行。
+func describe(pkg *types.Package) []string {
+	q := qualifier(pkg)
 	seen := map[string]bool{}
 	var out []string
 	add := func(format string, args ...any) {
@@ -84,33 +91,43 @@ func surface(dir string) ([]string, error) {
 		}
 	}
 
-	scope := pkg.Scope()
-	for _, name := range scope.Names() {
-		obj := scope.Lookup(name)
+	for _, name := range pkg.Scope().Names() {
+		obj := pkg.Scope().Lookup(name)
 		if !obj.Exported() {
 			continue
 		}
 		switch o := obj.(type) {
 		case *types.Const:
-			add("const %s %s", o.Name(), types.TypeString(o.Type(), qual))
+			// 常量值也纳入基线：改值不改名同样是 API 变更
+			add("const %s %s = %s", o.Name(), types.TypeString(o.Type(), q), o.Val().ExactString())
 		case *types.Var:
-			add("var %s %s", o.Name(), types.TypeString(o.Type(), qual))
+			add("var %s %s", o.Name(), types.TypeString(o.Type(), q))
 		case *types.Func:
-			add("func %s%s", o.Name(), signature(o.Type().(*types.Signature), qual))
+			add("func %s%s", o.Name(), signature(o.Type().(*types.Signature), q, true))
 		case *types.TypeName:
-			addType(o, qual, add)
+			describeType(o, q, add)
 		}
 	}
 	sort.Strings(out)
-	return out, nil
+	return out
 }
 
-func addType(o *types.TypeName, qual types.Qualifier, add func(string, ...any)) {
-	named, ok := o.Type().(*types.Named)
-	if !ok { // 别名 / 从其他地方引入
-		add("type %s = %s", o.Name(), types.TypeString(o.Type(), qual))
+func describeType(o *types.TypeName, q types.Qualifier, add func(string, ...any)) {
+	if isAlias(o) {
+		// 别名与定义类型必须可区分：输出 "type A = <底层>"。
+		// 别名节点的 RHS 名称不可在 Go 1.21 API 上取得，这里退到底层类型，
+		// 仍足以区分 "type A = int" 与 "type A int"。
+		add("type %s = %s", o.Name(), types.TypeString(o.Type().Underlying(), q))
 		return
 	}
+	named := o.Type().(*types.Named)
+
+	if tp := named.TypeParams(); tp != nil && tp.Len() > 0 {
+		add("type %s%s %s", o.Name(), typeParams(tp, q), types.TypeString(named.Underlying(), q))
+		describeMembers(o, named, q, add)
+		return
+	}
+
 	switch u := named.Underlying().(type) {
 	case *types.Struct:
 		fields := make([]string, 0, u.NumFields())
@@ -119,39 +136,105 @@ func addType(o *types.TypeName, qual types.Qualifier, add func(string, ...any)) 
 			if !f.Exported() {
 				continue
 			}
-			fields = append(fields, fmt.Sprintf("%s %s", f.Name(), types.TypeString(f.Type(), qual)))
+			tag := u.Tag(i)
+			if tag != "" {
+				fields = append(fields, fmt.Sprintf("%s %s %s", f.Name(), types.TypeString(f.Type(), q), strconv.Quote(tag)))
+				continue
+			}
+			fields = append(fields, fmt.Sprintf("%s %s", f.Name(), types.TypeString(f.Type(), q)))
 		}
 		add("type %s struct { %s }", o.Name(), strings.Join(fields, "; "))
 	case *types.Interface:
-		methods := make([]string, 0, u.NumExplicitMethods())
-		for i := 0; i < u.NumExplicitMethods(); i++ {
-			m := u.ExplicitMethod(i)
-			methods = append(methods, m.Name()+signature(m.Type().(*types.Signature), qual))
-		}
-		add("type %s interface { %s }", o.Name(), strings.Join(methods, "; "))
+		add("type %s interface { %s }", o.Name(), strings.Join(interfaceParts(u, q), "; "))
 	default:
-		add("type %s %s", o.Name(), types.TypeString(named.Underlying(), qual))
+		add("type %s %s", o.Name(), types.TypeString(named.Underlying(), q))
 	}
+	describeMembers(o, named, q, add)
+}
 
-	mset := types.NewMethodSet(types.NewPointer(named))
-	names := make([]string, 0, mset.Len())
-	sigs := map[string]*types.Signature{}
-	for i := 0; i < mset.Len(); i++ {
-		sel := mset.At(i)
+// isAlias 判断类型声明是否为别名（type A = X）。
+//
+// 兼容性：Go 1.22+ 提供 TypeName.IsAlias()/types.Alias，但本工具的 go.mod 是 1.21，
+// 因此用运行时类型名判断别名节点，并对 1.21（别名解析为 RHS 类型）退回结构判断。
+func isAlias(o *types.TypeName) bool {
+	if fmt.Sprintf("%T", o.Type()) == "*types.Alias" {
+		return true
+	}
+	named, ok := o.Type().(*types.Named)
+	return !ok || named.Obj() != o
+}
+
+// describeMembers 输出方法集：值接收者与指针接收者分别标注，
+// 这样"把方法从值接收者改成指针接收者"这类破坏性变更不会被漏报。
+func describeMembers(o *types.TypeName, named *types.Named, q types.Qualifier, add func(string, ...any)) {
+	valueSet := map[string]bool{}
+	vs := types.NewMethodSet(named)
+	for i := 0; i < vs.Len(); i++ {
+		if sel := vs.At(i); sel.Obj().Exported() {
+			valueSet[sel.Obj().Name()] = true
+		}
+	}
+	pointerSet := map[string]*types.Signature{}
+	ps := types.NewMethodSet(types.NewPointer(named))
+	for i := 0; i < ps.Len(); i++ {
+		sel := ps.At(i)
 		if !sel.Obj().Exported() {
 			continue
 		}
-		names = append(names, sel.Obj().Name())
-		sigs[sel.Obj().Name()] = sel.Obj().Type().(*types.Signature)
+		pointerSet[sel.Obj().Name()] = sel.Obj().Type().(*types.Signature)
+	}
+	names := make([]string, 0, len(pointerSet))
+	for n := range pointerSet {
+		names = append(names, n)
 	}
 	sort.Strings(names)
 	for _, n := range names {
-		add("method %s.%s%s", o.Name(), n, signature(sigs[n], qual))
+		recv := "(*" + o.Name() + ")"
+		if valueSet[n] {
+			recv = "(" + o.Name() + ")"
+		}
+		add("method %s.%s%s", recv, n, signature(pointerSet[n], q, false))
 	}
 }
 
-func signature(sig *types.Signature, qual types.Qualifier) string {
+// interfaceParts 输出嵌入接口（保持顺序）与**完整方法集**（含继承来的方法），
+// 避免"只比显式方法"导致嵌入接口变化漏报。
+func interfaceParts(u *types.Interface, q types.Qualifier) []string {
+	parts := make([]string, 0, u.NumEmbeddeds()+u.NumMethods())
+	for i := 0; i < u.NumEmbeddeds(); i++ {
+		parts = append(parts, "embedded "+types.TypeString(u.EmbeddedType(i), q))
+	}
+	methods := make([]string, 0, u.NumMethods())
+	for i := 0; i < u.NumMethods(); i++ {
+		m := u.Method(i)
+		if !m.Exported() {
+			continue
+		}
+		methods = append(methods, m.Name()+signature(m.Type().(*types.Signature), q, false))
+	}
+	sort.Strings(methods)
+	return append(parts, methods...)
+}
+
+// typeParams 输出泛型参数及其约束（constraint 变化必须可检出）。
+func typeParams(tp *types.TypeParamList, q types.Qualifier) string {
+	if tp == nil || tp.Len() == 0 {
+		return ""
+	}
+	parts := make([]string, 0, tp.Len())
+	for i := 0; i < tp.Len(); i++ {
+		p := tp.At(i)
+		parts = append(parts, p.Obj().Name()+" "+types.TypeString(p.Constraint(), q))
+	}
+	return "[" + strings.Join(parts, ", ") + "]"
+}
+
+// signature 输出参数与返回值；nameParams=true 时附带泛型参数（函数声明用）。
+func signature(sig *types.Signature, q types.Qualifier, nameParams bool) string {
 	var b strings.Builder
+	if nameParams {
+		b.WriteString(typeParams(sig.TypeParams(), q))
+	}
 	b.WriteString("(")
 	for i := 0; i < sig.Params().Len(); i++ {
 		if i > 0 {
@@ -159,11 +242,13 @@ func signature(sig *types.Signature, qual types.Qualifier) string {
 		}
 		p := sig.Params().At(i)
 		if sig.Variadic() && i == sig.Params().Len()-1 {
-			b.WriteString("...")
-			b.WriteString(types.TypeString(p.Type().(*types.Slice).Elem(), qual))
-			continue
+			if sl, ok := p.Type().(*types.Slice); ok {
+				b.WriteString("...")
+				b.WriteString(types.TypeString(sl.Elem(), q))
+				continue
+			}
 		}
-		b.WriteString(types.TypeString(p.Type(), qual))
+		b.WriteString(types.TypeString(p.Type(), q))
 	}
 	b.WriteString(")")
 	if r := sig.Results(); r.Len() > 0 {
@@ -175,11 +260,21 @@ func signature(sig *types.Signature, qual types.Qualifier) string {
 			if i > 0 {
 				b.WriteString(", ")
 			}
-			b.WriteString(types.TypeString(r.At(i).Type(), qual))
+			b.WriteString(types.TypeString(r.At(i).Type(), q))
 		}
 		if r.Len() > 1 {
 			b.WriteString(")")
 		}
 	}
 	return b.String()
+}
+
+// qualifier 用包路径限定类型，避免"不同包同名类型"被混为同一条基线。
+func qualifier(self *types.Package) types.Qualifier {
+	return func(p *types.Package) string {
+		if p == self {
+			return ""
+		}
+		return p.Path()
+	}
 }

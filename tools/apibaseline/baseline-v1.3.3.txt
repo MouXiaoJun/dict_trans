@@ -1,12 +1,12 @@
 func BatchTranslate(any, bool) error
-func BatchTranslateOf([]*T, bool) error
+func BatchTranslateOf[T any]([]*T, bool) error
 func ClearDBCache()
 func ClearDictTableCache()
 func ClearDictTableTwoCache()
-func CreateDictTableTranslatorFromDB(*sql.DB, string) DictTableTranslator
-func CreateDictTableTranslatorFromDBWithConfig(*sql.DB, *TableConfig) DictTableTranslator
-func CreateDictTableTwoTranslatorFromDB(*sql.DB, string, string) DictTableTwoTranslator
-func CreateDictTableTwoTranslatorFromDBWithConfig(*sql.DB, *TableConfig, *TableConfig) DictTableTwoTranslator
+func CreateDictTableTranslatorFromDB(*database/sql.DB, string) DictTableTranslator
+func CreateDictTableTranslatorFromDBWithConfig(*database/sql.DB, *TableConfig) DictTableTranslator
+func CreateDictTableTwoTranslatorFromDB(*database/sql.DB, string, string) DictTableTwoTranslator
+func CreateDictTableTwoTranslatorFromDBWithConfig(*database/sql.DB, *TableConfig, *TableConfig) DictTableTwoTranslator
 func DefaultDictDataTableConfig(string) *TableConfig
 func DefaultDictTypeTableConfig(string) *TableConfig
 func DefaultEnumTranslator() *EnumTranslator
@@ -19,7 +19,7 @@ func GetDict(string) map[string]string
 func GetEnum(string) map[string]string
 func GetFramework() *Framework
 func Mask(any) error
-func MaskOf(*T) error
+func MaskOf[T any](*T) error
 func NewBatchQueryOptimizer() *BatchQueryOptimizer
 func NewDictManager() *DictManager
 func NewFramework(*Config) *Framework
@@ -42,55 +42,55 @@ func ResetConfig()
 func SetConfig(*Config)
 func Translate(any) error
 func TranslateBatch(any, *BatchOptions) error
-func TranslateOf(*T) error
+func TranslateOf[T any](*T) error
 func TranslateWith(any, ...Option) error
 func TranslateWithOptions(any, *TranslateOptions) error
 func WithContext(context.Context) Option
 func WithParallel() Option
 func WithoutPrefetch() Option
-method BatchQueryOptimizer.AddQuery(string, string, func(string, error))
-method BatchQueryOptimizer.ExecuteBatch(string, func([]string) (map[string]string, error))
-method DBTranslatorFunc.Query(string, string, string, any) (string, error)
-method DefaultTranslateStrategy.Name() string
-method DefaultTranslateStrategy.Translate(*TranslateContext) error
-method DictManager.BatchTranslate(any, bool) error
-method DictManager.GetDict(string) map[string]string
-method DictManager.Mask(any) error
-method DictManager.RegisterDict(string, map[string]string)
-method DictManager.RegisterMaskFormat(string, MaskFormatter)
-method DictManager.RegisterTranslator(string, Translator)
-method DictManager.Translate(any) error
-method DictManager.TranslateBatch(any, *BatchOptions) error
-method DictManager.TranslateWith(any, ...Option) error
-method DictManager.TranslateWithOptions(any, *TranslateOptions) error
-method DictTableTranslatorFunc.QueryDict(string, string) (string, error)
-method DictTableTwoTranslatorFunc.QueryDict(string, string) (string, error)
-method EnumTranslator.Get(string) map[string]string
-method EnumTranslator.Register(string, map[string]string)
-method EnumTranslator.Translate(any, string, string) (string, error)
-method Framework.ClearCache() error
-method Framework.GetMetrics() map[string]*Metric
-method Framework.Init() error
-method Framework.Preloaded(string, string) (string, bool)
-method Framework.RegisterDict(string, map[string]string)
-method Framework.RegisterTranslator(string, Translator)
-method Framework.Translate(any, ...*TranslateOptions) error
-method Metric.GetAverageTime() int64
-method PerformanceMonitor.GetMetrics() map[string]*Metric
-method PerformanceMonitor.Record(string, int64, error)
-method PreloadManager.Clear()
-method PreloadManager.Get(string, string) (string, bool)
-method PreloadManager.Preload(string, func() (map[string]string, error)) error
-method StrategyManager.GetStrategy(string) TranslateStrategy
-method StrategyManager.RegisterStrategy(TranslateStrategy)
-method StrategyManager.SetDefaultStrategy(TranslateStrategy)
-method TableConfig.BuildQuery(string) (string, []any)
-method TableConfig.BuildQueryAll(string) (string, []any)
-method TableConfig.BuildQueryIn(string, []string) (string, []any)
-method TableConfig.BuildQueryWithKey(string, string) (string, []any)
-method TableConfig.BuildTypeCheckQuery(string) (string, []any)
-method TranslatorFunc.Translate(any, string, string) (string, error)
-method UnWrapperFunc.UnWrap(any) (any, error)
+method (*BatchQueryOptimizer).AddQuery(string, string, func(string, error))
+method (*BatchQueryOptimizer).ExecuteBatch(string, func([]string) (map[string]string, error))
+method (*DefaultTranslateStrategy).Name() string
+method (*DefaultTranslateStrategy).Translate(*TranslateContext) error
+method (*DictManager).BatchTranslate(any, bool) error
+method (*DictManager).GetDict(string) map[string]string
+method (*DictManager).Mask(any) error
+method (*DictManager).RegisterDict(string, map[string]string)
+method (*DictManager).RegisterMaskFormat(string, MaskFormatter)
+method (*DictManager).RegisterTranslator(string, Translator)
+method (*DictManager).Translate(any) error
+method (*DictManager).TranslateBatch(any, *BatchOptions) error
+method (*DictManager).TranslateWith(any, ...Option) error
+method (*DictManager).TranslateWithOptions(any, *TranslateOptions) error
+method (*EnumTranslator).Get(string) map[string]string
+method (*EnumTranslator).Register(string, map[string]string)
+method (*EnumTranslator).Translate(any, string, string) (string, error)
+method (*Framework).ClearCache() error
+method (*Framework).GetMetrics() map[string]*Metric
+method (*Framework).Init() error
+method (*Framework).Preloaded(string, string) (string, bool)
+method (*Framework).RegisterDict(string, map[string]string)
+method (*Framework).RegisterTranslator(string, Translator)
+method (*Framework).Translate(any, ...*TranslateOptions) error
+method (*Metric).GetAverageTime() int64
+method (*PerformanceMonitor).GetMetrics() map[string]*Metric
+method (*PerformanceMonitor).Record(string, int64, error)
+method (*PreloadManager).Clear()
+method (*PreloadManager).Get(string, string) (string, bool)
+method (*PreloadManager).Preload(string, func() (map[string]string, error)) error
+method (*StrategyManager).GetStrategy(string) TranslateStrategy
+method (*StrategyManager).RegisterStrategy(TranslateStrategy)
+method (*StrategyManager).SetDefaultStrategy(TranslateStrategy)
+method (*TableConfig).BuildQuery(string) (string, []any)
+method (*TableConfig).BuildQueryAll(string) (string, []any)
+method (*TableConfig).BuildQueryIn(string, []string) (string, []any)
+method (*TableConfig).BuildQueryWithKey(string, string) (string, []any)
+method (*TableConfig).BuildTypeCheckQuery(string) (string, []any)
+method (DBTranslatorFunc).Query(string, string, string, any) (string, error)
+method (DictTableTranslatorFunc).QueryDict(string, string) (string, error)
+method (DictTableTwoTranslatorFunc).QueryDict(string, string) (string, error)
+method (TranslatorFunc).Translate(any, string, string) (string, error)
+method (UnWrapperFunc).UnWrap(any) (any, error)
 type BatchOptions struct { Parallel bool; BatchQuery bool; Concurrency int }
 type BatchQueryOptimizer struct {  }
 type Cache interface { Clear() error; Delete(string) error; Get(string) (string, bool); Set(string, string, int) error }

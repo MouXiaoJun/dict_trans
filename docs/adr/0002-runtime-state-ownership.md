@@ -1,7 +1,7 @@
 # ADR 0002：运行时隔离契约 —— Legacy / Isolated 两种显式模式
 
-- 状态：**提议（proposed，rev2）—— 待 Owner 批准后再实施**
-- 日期：2026-12-13（rev1） / 2026-12-13（rev2：按复审意见重写）
+- 状态：**提议（proposed，rev3）—— 待 Owner 批准后再实施**
+- 日期：2026-12-13（rev1）/ 2026-12-13（rev2：Legacy/Isolated 显式模式）/ 2026-12-13（rev3：按二轮复审修正缓存作用域与 API 草案）
 - 相关：[架构可行性评估 rev2](../architecture-assessment-v1.4.md)、[ADR 0001](0001-stay-single-package.md)、[roadmap](../roadmap.md)
 - 决策者：maintainer（待批）
 
@@ -33,8 +33,14 @@ rev1 的方案是"每个组件可空、为空则回落全局"。复审指出该�
 2. `DictManager` 是运行时状态的唯一所有者；包级 API 继续是 `defaultManager` 的薄委托。
 3. `Framework` 自身**不持有翻译期配置**；它组合一个 `DictManager`，配置归该 manager。
    `NewFramework(cfg)` 保持现有行为（Legacy 绑定）；新增 `NewFrameworkWithManager` 组合隔离实例。
-4. **缓存失效按命名空间**：实例级 `Clear*` 只切换本实例的缓存代次，
-   绝不对共享 `CustomCache` 调用 `Clear()`。
+4. **缓存失效作用域**（rev3 修正）：
+   - **Isolated** 的 `Clear*` 只切换本实例的缓存代次，绝不对共享 `CustomCache` 调用 `Clear()`；
+   - **Legacy** 的后端是进程级共享的，因此 Legacy manager 的实例级 `Clear*` **等价于包级调用**，
+     **影响所有 Legacy 实例**——不得承诺"只影响本实例"；
+   - 若 Legacy Framework 与 Isolated manager 共用同一个外部 `CustomCache`，
+     Legacy 的 `Framework.ClearCache()` 仍可能调用整个存储的 `Clear()`，
+     命名空间机制无法阻止底层存储被整体清空。**这是必须文档化的共享责任边界**，
+     并纳入 §验收矩阵（见评估 §7.1 第 3/4 项的加强版）。
 5. **配置快照**：Isolated 构造/设置时做结构化复制；旧 `SetConfig` 契约保持不变
    （完整替换、调用方不得就地修改）。不对 `map[string]any` 做通用深拷贝。
 6. **D5 修复**：Framework 解析到内置默认策略时走与普通翻译完全相同的一次调用
@@ -46,6 +52,50 @@ rev1 的方案是"每个组件可空、为空则回落全局"。复审指出该�
    `BatchMode`）只标 Deprecated，v1.x 不删除。
 9. **观测与取消**：`TranslateOptions.Context` 明确为中间件 Metadata（N1），指标保持
    Framework 范围（N2）；热路径不承担观测开销。
+10. **不删除 `f.cache`**（rev3 修正）：它是 Legacy `ClearCache` 语义的兼容实现，
+    v1.4.0 只新增 Isolated 语义，不强制移除既有私有字段。
+11. **不新增 `TranslateContext.Manager`**（rev3 修正）：D5 已用"识别内置默认策略并重定向"
+    解决，公开结构体加字段会破坏下游非键值字面量，收益不足。
+12. **不允许"部分隔离"作为 Isolated 交付**（rev3 修正）：Isolated 要么完整隔离
+    （枚举 / 后端 / 缓存 / 配置 / 解包器全部实例化），要么不发布；不存在"只隔离配置与缓存"
+    的降级形态。
+
+## 公开 API 草案（Owner 已确认形态）
+
+```go
+// 隔离实例
+type ManagerOptions struct {
+    Config *Config // 仅此一项；不设重复的注册入口
+}
+
+func NewIsolatedManager(options ManagerOptions) (*DictManager, error)
+
+// 实例级注册（与包级同名，方法集扩张已知并接受）
+func (m *DictManager) RegisterEnum(name string, enum map[string]string)
+func (m *DictManager) RegisterDBTranslator(translator DBTranslator)
+func (m *DictManager) RegisterDictTableTranslator(translator DictTableTranslator)
+func (m *DictManager) RegisterDictTableTwoTranslator(translator DictTableTwoTranslator)
+func (m *DictManager) RegisterUnWrapper(unwrapper UnWrapper)
+
+// 实例级配置
+func (m *DictManager) SetConfig(config *Config) // 结构化快照
+func (m *DictManager) GetConfig() *Config
+
+// 实例级缓存开关与失效（沿用现有命名，不引入通用 kind 参数）
+func (m *DictManager) EnableDBCache(enabled bool)
+func (m *DictManager) EnableDictTableCache(enabled bool)
+func (m *DictManager) EnableDictTableTwoCache(enabled bool)
+func (m *DictManager) ClearDBCache()
+func (m *DictManager) ClearDictTableCache()
+func (m *DictManager) ClearDictTableTwoCache()
+
+// Framework：只收 Manager，不再接受第二份 Config（避免重新引入双配置源）
+func NewFrameworkWithManager(manager *DictManager) *Framework
+func (f *Framework) Manager() *DictManager
+```
+
+具体错误返回、nil 输入、以及**在 Legacy 实例上调用实例级方法**的行为，在 v1.4.0 的 API 契约
+专项文档中固定；本 ADR 只确认形态与边界。
 
 ## 依据
 
@@ -92,4 +142,5 @@ rev1 的方案是"每个组件可空、为空则回落全局"。复审指出该�
 
 - 若 Owner 不接受新增 API 面，则退回"仅修缺陷 + 文档约束"，隔离能力放弃。
 - 若业务确认只需单数据源且枚举天然全局，可只实现配置与缓存两项实例化。
-- 若 v1.4.0 实施中发现 Isolated 路径性能无可接受区间的回退，则该决策降级为"配置 + 缓存实例化"。
+- 若 v1.4.0 实施中发现 Isolated 路径性能不可接受，则**暂停发布 v1.4.0**并回到设计阶段；
+  不以"只隔离配置与缓存"的部分隔离形态交付（见决策 12）。

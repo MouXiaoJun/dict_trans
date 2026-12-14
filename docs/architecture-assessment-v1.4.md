@@ -3,7 +3,19 @@
 > 文档头：`status: proposed for review (rev2)` · `owner: maintainer` · `last_verified: 2026-12-13`
 > 基线：`main@798e511`（v1.3.3）· 本轮**只做审计与评估**，未修改任何生产代码
 >
-> **rev2 修订要点**（依据 Owner 复审意见）：
+> **rev3 修订要点**（依据二轮复审）：
+> 1. 缓存失效作用域按模式区分：**Legacy 的实例级 `Clear*` 等价于包级**（后端共享），
+>    不得承诺"只影响本实例"；共享 `CustomCache` 的边界（Legacy `ClearCache()` 仍可能清空整个存储）
+>    明确文档化并纳入验收。
+> 2. 删除 `TranslateContext.Manager` 提案（D5 已用"识别内置默认策略并重定向"解决）。
+> 3. 不强制删除 `f.cache`（Legacy `ClearCache` 的兼容实现）。
+> 4. **不允许"部分隔离"作为 Isolated 交付**；性能不达标则暂停发布，不降级。
+> 5. 公开 API 形态按 Owner 确认的草案固定（`ManagerOptions` 仅 `Config`、
+>    `NewFrameworkWithManager(manager)` 只收 Manager、实例级缓存沿用现有命名）。
+> 6. API 基线工具已补齐泛型约束、值/指针接收者、常量值、嵌入接口、结构体 Tag、类型别名、
+>    包身份等检测，并自带正/反向测试；基线由 **v1.3.3 生产源码**重新生成。
+>
+> **rev2 修订要点**（依据首轮复审意见）：
 > 1. 废弃"每组件 nil 回落全局"的设计，改为 **Legacy / Isolated 两种显式运行模式**，共用一套执行引擎。
 > 2. D2/D3 重新定性为 **API 设计缺陷与历史兼容风险**（R1/R2），不作 PATCH 缺陷处理。
 > 3. `Framework` 明确为门面：**自身不持有翻译期配置**，其 `DictManager` 可以持有自己的配置。
@@ -104,16 +116,18 @@
 
 **D5 · `DefaultTranslateStrategy` 绕过所属 manager，且自成一条不完整路径**
 - 位置 `strategy.go:50-61`（直接 `defaultManager.Translate`）。
-- 证据：`tests/audit/behavior_test.go::TestKnownDefectD5_DefaultStrategyUsesGlobalManager`
-  （Framework 上注册的字典，经命名策略翻译为空）。
+- 证据：`tests/audit/behavior_test.go::TestDefaultStrategyUsesFrameworkManager` /
+  `TestDefaultStrategyHonorsParallelOption` / `TestDefaultStrategyHonorsSkipCacheOption`
+  （修复前三条在 `798e511` 上分别得到空结果、并发峰值 0、仍命中缓存）。
 - 定性：**库缺陷**，且是 v1.3.2 修"空实现"时引入的。
 - 修法要求（不止换 manager）：
   1. `Framework.Translate` 解析到内置默认策略时，**走与普通路径完全相同的一次调用**
      （`manager.TranslateWithOptions`），从而保留 `Parallel` / `SkipCache` / `Metadata` /
      中间件 / 错误传播语义；
   2. 指标只在 Framework 出口记录一次，不重复计数；
-  3. 直接调用 `DefaultTranslateStrategy.Translate(ctx)` 时，使用 `ctx.Manager`（新增可选字段）
-     指向的 manager；未设置时回落 `defaultManager`（Legacy 兼容）；
+  3. 直接调用 `DefaultTranslateStrategy.Translate(ctx)`（不经 Framework）时行为保持不变
+     （等价包级 `Translate`，作用于默认管理器）；**不新增 `TranslateContext.Manager` 字段**
+     ——公开结构体加字段会破坏下游非键值字面量，且 D5 用重定向已可解决；
   4. 用户自定义策略维持现有扩展语义（由用户自己决定走什么路径）。
 
 ### 3.2 R 类：API 设计缺陷与历史兼容风险（不作为 PATCH 修）
@@ -222,11 +236,21 @@ func NewIsolatedManager(opts ManagerOptions) (*DictManager, error) { /* 全部�
 | 调用 | Legacy | Isolated |
 | --- | --- | --- |
 | 包级 `ClearDBCache` / `ClearDictTableCache` / `ClearDictTableTwoCache` | 影响所有 Legacy 实例（现状） | **不受影响** |
-| `m.ClearDB(...)` / `m.ClearDictTable(...)`（新增） | 同左（只换本实例命名空间） | 只换本实例命名空间 |
-| `Framework.ClearCache()` | 保持现状（有 `CustomCache` 则调 `Clear()`） | **只做本实例命名空间失效**，绝不调用共享存储的 `Clear()` |
+| 实例级 `m.ClearDBCache()` 等（新增） | **等价于包级调用，影响所有 Legacy 实例**（后端是进程级共享的，不能承诺局部生效） | 只换本实例命名空间 |
+| `Framework.ClearCache()`（Legacy 绑定） | 保持现状：有 `CustomCache` 则调用 `Clear()`（可能清空整个共享存储） | 不适用（Isolated 用实例级 `Clear*`） |
+| `Framework.ClearCache()`（Isolated 绑定，`NewFrameworkWithManager`） | 不适用 | **只做本实例命名空间失效**，绝不调用共享存储的 `Clear()` |
 
 命名空间机制沿用现状：每次后端注册/清空都生成新的 nonce（`result_cache.go:27-32`），
-旧条目不可达、按 TTL 回收。**实例级 API 不得对 `CustomCache` 调用 `Clear()`**。
+旧条目不可达、按 TTL 回收。
+
+**共享外部缓存的边界（必须文档化）**：若 Legacy Framework 与 Isolated manager 共用同一个
+`CustomCache`，Legacy 的 `ClearCache()` 仍会调用底层 `Clear()` 把整个存储清空——
+随机命名空间只能隔离**键**，不能阻止**整体清空**。因此：
+
+- 不承诺"共享同一 `CustomCache` 时两种模式互不影响"；
+- 需要强隔离的场景，`CustomCache` 也应当按实例分开（或使用带前缀的存储视图）；
+- 验收矩阵第 3/4 项增加"Legacy 侧 `ClearCache()` 对 Isolated 的影响"用例，断言**已知的坏行为**
+  （即记录该边界），而不是假装安全。
 
 ### 4.4 Framework 的定位与两个构造入口
 
@@ -234,14 +258,15 @@ func NewIsolatedManager(opts ManagerOptions) (*DictManager, error) { /* 全部�
   （`Plugins` / `PreloadDicts` / 是否启用指标）+ `PreloadManager` + `PerformanceMonitor` + `StrategyManager`。
 - `NewFramework(cfg)`：**Legacy 绑定**——`manager = NewDictManager()`（Legacy 模式），
   `cfg` 仅用于 `Init()`（插件、预加载、是否创建内部 cache）。行为与今天**完全一致**（含 `ClearCache`）。
-- `NewFrameworkWithManager(cfg *Config, m *DictManager)`（新增）：**Isolated 绑定**——
-  预加载走 `m` 的后端，翻译走 `m`，包级注册不影响它。
+- `NewFrameworkWithManager(m *DictManager)`（新增）：**Isolated 绑定**，**只接收 manager**，
+  不接受第二份 `Config`（避免重新引入双配置源）。预加载走 `m` 的后端，翻译走 `m`，
+  包级注册不影响它；`Framework.Manager()` 返回所组合的 manager。
 - `Framework.Translate`：解析策略 →
   - 内置默认策略 → **直接走 `m.TranslateWithOptions(v, opts)`**（唯一执行路径，语义完整）；
   - 用户自定义策略 → 保持现有扩展语义（用户自己决定路径）。
   指标在 Framework 出口记录一次。
-- 删除 `f.cache`（`framework.go:38-42` 那份从未被结果缓存使用的内存缓存）——
-  它只服务于 `ClearCache`，Isolated 下语义已由 §4.3 覆盖。
+- **不删除 `f.cache`**（`framework.go:38-42`）：它是 Legacy `ClearCache` 语义的既有实现，
+  删除属于无必要的兼容性风险。v1.4.0 只新增 Isolated 的缓存作用域语义（§4.3），不动 Legacy 实现。
 
 ### 4.5 组件归属与"可共享 / 必须隔离"的判定
 
@@ -265,32 +290,33 @@ func NewIsolatedManager(opts ManagerOptions) (*DictManager, error) { /* 全部�
 
 | 位置 | 说明 |
 | --- | --- |
-| `tools/apibaseline/` | stdlib-only 的 `go/ast` + `go/types` 工具，输出**规范化单行条目**：函数签名、类型底层、导出结构体字段、接口方法、方法集（含泛型约束） |
-| `tools/apibaseline/baseline-v1.3.3.txt` | v1.3.3 基线（138 行） |
+| `tools/apibaseline/` | stdlib-only 的 `go/ast` + `go/types` 工具，输出**规范化单行条目**，覆盖：函数签名（含变参、**泛型约束**）、类型底层、**别名 vs 定义类型**、导出结构体字段（**含 struct tag**）、**接口嵌入 + 完整方法集**、**值/指针接收者分别标注**、常量（**含值**）、变量；类型身份用**包路径**限定（避免同名包混淆） |
+| `tools/apibaseline/main_test.go` | 工具自身的正/反向测试：泛型约束、接收者、常量值/类型、嵌入接口、struct tag、别名、同名包身份 7 项**必须检出**；非公开变更**不得**产生差异 |
+| `tools/apibaseline/baseline-v1.3.3.txt` | 由 **v1.3.3 生产源码（`798e511`）** 生成的基线（138 行）；不得用待验收代码充当基线 |
 | 用法 | `go run ./tools/apibaseline -dir . > /tmp/api.txt && diff -u tools/apibaseline/baseline-v1.3.3.txt /tmp/api.txt` |
 
-自测已做：在副本包上**新增一个结构体字段**并**把一个函数改成变参**，工具精确报出这两处差异
-（其余 136 行无噪音）。
+自测：见上表 `main_test.go`（7 项检出 + 1 项反向）；另在副本包上验证过"新增结构体字段 + 函数改变参"
+能被精确报出，其余行零噪音。
 
 数量统计降为辅助：生产导出顶层声明 92 + 导出方法 57 = **149**；唯一导出名 121；
 导出结构体字段 49；接口方法 24。早期"197"的口径是 `grep` 跨**全部** `*.go` 求和，
 其中 105 个是测试文件里的 `TestXxx`/`BenchmarkXxx`/`TestUser`，不属于公开 API。
 
-### 5.2 新增 API 清单（受控）
+### 5.2 新增 API 清单（Owner 已确认形态）
 
-| 新增项 | 必要性 | 兼容性 |
-| --- | --- | --- |
-| `NewIsolatedManager(ManagerOptions) (*DictManager, error)` | Isolated 模式的唯一入口 | 纯新增 |
-| `ManagerOptions{Config *Config; Enums map[string]map[string]string}` | 构造期声明式配置 | 纯新增 |
-| `m.RegisterDBTranslator / RegisterDictTableTranslator / RegisterDictTableTwoTranslator` | 实例级后端 | 纯新增 |
-| `m.RegisterEnum(name, map)` | 实例级枚举 | 纯新增 |
-| `m.SetConfig(*Config)` | 实例配置快照 | 纯新增 |
-| `m.ClearDB() / m.ClearDictTable() / m.ClearDictTableTwo()` | 实例级缓存失效 | 纯新增 |
-| `m.EnableCache(kind, bool)` | 实例级缓存开关 | 纯新增（也可只提供选项） |
-| `NewFrameworkWithManager(*Config, *DictManager)` | Framework 组合隔离实例 | 纯新增 |
-| `TranslateContext.Manager *DictManager` | 默认策略取 manager（D5） | 纯新增字段 |
+| 新增项 | 说明 |
+| --- | --- |
+| `type ManagerOptions struct { Config *Config }` | 只有 `Config` 一项；枚举等一律走注册方法，避免重复初始化入口 |
+| `NewIsolatedManager(ManagerOptions) (*DictManager, error)` | Isolated 模式的唯一入口 |
+| `m.RegisterEnum / RegisterDBTranslator / RegisterDictTableTranslator / RegisterDictTableTwoTranslator / RegisterUnWrapper` | 实例级注册，与包级同名（方法集扩张已知并接受） |
+| `m.SetConfig(*Config) / m.GetConfig() *Config` | 实例配置快照 |
+| `m.EnableDBCache / EnableDictTableCache / EnableDictTableTwoCache` | 沿用现有命名，**不引入通用 kind 参数** |
+| `m.ClearDBCache / ClearDictTableCache / ClearDictTableTwoCache` | 同上；Legacy 下等价包级（见 §4.3） |
+| `NewFrameworkWithManager(*DictManager) *Framework` | **只收 Manager**，不收第二份 Config |
+| `*(Framework).Manager() *DictManager` | 只返回所组合的 manager |
 
-**不新增**：Engine/Resolver 抽象、`MergeConfig`、`Mode()` 查询（模式是构造期事实，不需要运行时查询 API）。
+**明确不新增**：`TranslateContext.Manager`（D5 已用重定向解决）、Engine/Resolver 抽象、
+`MergeConfig`、`Mode()` 查询、通用 `EnableCache(kind, bool)`、预加载清理入口。
 
 ### 5.3 行为兼容性矩阵
 
@@ -301,9 +327,9 @@ func NewIsolatedManager(opts ManagerOptions) (*DictManager, error) { /* 全部�
 | 包级 API | 行为不变 |
 | `NewFramework(cfg)` | 行为不变（保留 `ClearCache` 语义、保留"翻译期用全局配置"的历史行为） |
 | `NewFrameworkWithManager` | 新增，不参与兼容 |
-| `DefaultTranslateStrategy.Translate` 直接调用 | 有 `ctx.Manager` 用它的 manager，否则回落 `defaultManager`（与今天一致） |
+| `DefaultTranslateStrategy.Translate` 直接调用 | 行为不变：等价包级 `Translate`（作用于默认管理器）；经 `Framework.Translate` 时被重定向到该 Framework 的 manager |
 | `SetConfig` | 语义不变（R1/R2 保持），只在文档中明确"完整替换 + 不得就地改" |
-| `f.cache` 删除 | 私有字段，无影响 |
+| `f.cache` 保留 | 私有字段不改（Legacy `ClearCache` 兼容实现） |
 
 ### 5.4 待明确的行为细节（实施时用测试固定）
 
@@ -347,8 +373,10 @@ func NewIsolatedManager(opts ManagerOptions) (*DictManager, error) { /* 全部�
 | --- | --- | --- |
 | 1 | A/B 注册同名枚举、不同值 | 各自返回自己的值 |
 | 2 | A/B 连接不同后端、相同查询键 | 不串用数据 |
-| 3 | A/B 共用同一个 `CustomCache` | 命名空间隔离 |
-| 4 | A 清空缓存 | B 不受影响 |
+| 3 | A/B（均为 Isolated）共用同一个 `CustomCache` | 键命名空间隔离（互不命中） |
+| 3b | Legacy 与 Isolated 共用同一个 `CustomCache` | **记录已知边界**：Legacy `ClearCache()` 会清空整个存储；文档化、不承诺互不影响 |
+| 4 | Isolated A 清空缓存 | Isolated B 不受影响 |
+| 4b | Legacy 实例级 `Clear*` | 等价包级：影响所有 Legacy 实例（文档化，不承诺局部） |
 | 5 | A 替换 DB 后端 | 旧请求不污染新后端缓存 |
 | 6 | A 改配置 | B 不受影响 |
 | 7 | Isolated 未注册后端 | 报错，不访问全局后端 |
@@ -393,14 +421,21 @@ P0 与 P1–P4 分开发布：**P0 只修缺陷，不改契约**；v1.4.0 一次
 | 11 | 探针作为可复现交付物；会触发 race 的独立归档、不进默认 CI |
 | 12 | 补完整验收矩阵；Legacy 与 Isolated 分别做性能与分配测量 |
 
-### 9.2 仍需 Owner/实现阶段确认的细节（不阻塞 P0）
+### 9.2 已决结论（二轮复审）
 
-1. 新增 API 的**命名与形态**：`NewIsolatedManager(ManagerOptions)` vs
-   `NewDictManager(WithIsolation()...)`（选项式）。建议前者（显式、两个模式入口对称）。
-2. `m.EnableCache(kind, bool)` 是否需要，或只保留构造期选项。
-3. 是否为 `Framework` 暴露 `Manager()` 访问器（便于用户在 Isolated 下注册）。
-4. v1.4.0 是否顺带把 `Register*` 的"实例级"形态统一命名（`RegisterDictTableTranslator` 与
-   `m.RegisterDictTableTranslator` 同名方法，方法集扩张是否可接受）。
+| 事项 | 结论 |
+| --- | --- |
+| 入口形态 | `NewIsolatedManager(ManagerOptions)` |
+| `ManagerOptions` 字段 | 仅 `Config`；枚举等走注册方法 |
+| 实例级缓存 | 沿用 `EnableDBCache` / `ClearDBCache` 等现有命名，**不用通用 kind 参数** |
+| `Framework.Manager()` | 暴露，只返回所组合的 manager |
+| `NewFrameworkWithManager` | 只收 Manager，不收第二份 Config |
+| 实例级与包级同名方法 | 接受方法集扩张 |
+| 实例级 `RegisterUnWrapper` | 需要 |
+| `TranslateContext.Manager` | **不新增** |
+
+**实施阶段仍需固定的细节**（写进 v1.4.0 API 契约专项文档，不阻塞 v1.3.4）：
+nil 输入、错误返回形态、以及在 Legacy 实例上调用实例级方法的行为（等价包级 vs 报错）。
 
 ---
 
