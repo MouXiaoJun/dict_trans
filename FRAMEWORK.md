@@ -2,7 +2,7 @@
 
 本页描述现有 Framework 包装层。维护范围不包含补齐历史扩展设想；以 [README 的当前执行边界](README_zh.md#框架模式高级功能) 为准。
 
-注意：`MaxConcurrency`、`DBPoolSize`、`BatchOptions.Concurrency` 目前不控制 worker/数据库连接池；`TranslateOptions` 仅 `Strategy` 被 `Framework.Translate` 消费。`Plugin.Execute` 和已注册工厂不自动调用，中间件是调用级钩子（字段信息不会自动填充）。下方接口示意不能视为这些能力已接通。
+注意：`MaxConcurrency` 已接入并行 worker 数（`<= 0` 时按 `GOMAXPROCS`，每个 worker 至少 256 个元素）；`DBPoolSize`、`BatchOptions.Concurrency` 仍不控制数据库连接池；`TranslateOptions` 仅 `Strategy` 被 `Framework.Translate` 消费。`Plugin.Execute` 和已注册工厂不自动调用，中间件是调用级钩子（字段信息不会自动填充）。下方接口示意不能视为这些能力已接通。
 
 ## 🚀 核心特性
 
@@ -80,8 +80,9 @@ import "github.com/MouXiaoJun/dict_trans"
 // 创建自定义配置
 config := &dict.Config{
     Performance: dict.PerformanceConfig{
-        BatchQueryThreshold: 10,  // 批量查询阈值
-        ParallelThreshold:   100, // 并行处理阈值
+        BatchQueryThreshold: 10,   // 批量查询阈值
+        ParallelThreshold:   4096, // 并行处理阈值（实测交叉点，低于此值并行更慢）
+        MaxConcurrency:      0,    // worker 上限，0 = GOMAXPROCS
     },
     Cache: dict.CacheConfig{
         Enabled:   true,
@@ -257,8 +258,8 @@ dict.TranslateBatch(&items, options)
 config := &dict.Config{
     Performance: dict.PerformanceConfig{
         // 根据数据量调整阈值
-        BatchQueryThreshold: 10,  // 小批量：10
-        ParallelThreshold:   100,  // 大批量：100
+        BatchQueryThreshold: 10,   // 小批量：10
+        ParallelThreshold:   4096, // 低于 4096 条用顺序路径更快（反射是 CPU 密集，worker 调度盖过收益）
         
         // 预加载常用字典
         PreloadDicts: []string{"sex", "status", "priority"},

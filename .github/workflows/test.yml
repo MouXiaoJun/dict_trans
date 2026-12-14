@@ -47,7 +47,13 @@ jobs:
         go test -v -race -coverprofile=coverage.out $PACKAGES
     
     - name: Fuzz (short)
-      run: go test -run xxx -fuzz FuzzParseDBTag -fuzztime 10s ./
+      run: |
+        go test -run xxx -fuzz FuzzParseDBTag -fuzztime 10s ./
+        go test -run xxx -fuzz FuzzMask -fuzztime 10s ./
+
+    - name: Race regressions (parallel aliasing, config snapshot)
+      run: |
+        go test -race -count=1 -run 'TestParallelTopLevelAliasIsTranslatedOnce|TestParallelHonorsMaxConcurrency|TestConcurrentConfigRegistrationAndTranslate|TestSetConfigNilFallsBackToDefault' ./
 
     - name: Check test coverage
       if: success()
@@ -57,3 +63,27 @@ jobs:
         else
           echo "No coverage file generated"
         fi
+
+  cross-platform:
+    name: Cross-platform (stable)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Set up Go
+      uses: actions/setup-go@v4
+      with:
+        go-version: 'stable'
+
+    - name: Vet
+      run: go vet ./...
+
+    - name: Run tests
+      # macOS/Windows 上不启用 -race：race 检测器需要可用的 C 工具链，
+      # 这里只验证"能不能编译并正确翻译"，race 由 ubuntu job 负责。
+      run: go test -count=1 ./

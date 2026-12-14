@@ -143,23 +143,25 @@ Compatibility: existing custom-cache keys become cold after this key-format chan
 
 ## Performance
 
-Apple M-series, `go test -bench . -benchmem` (numbers move ±20% run to run):
+Apple M5, `go test -bench . -benchmem`, sequential path with in-memory dictionaries (numbers move ±30% run to run on a loaded machine):
 
-| Benchmark | v1.0.0 | v1.2.1 |
+| Benchmark | v1.0.0 | current |
 | --- | --- | --- |
-| single struct, in-memory dict | 939 ns/op · 4 allocs | **175 ns/op · 1 alloc** |
-| 1000-element slice, sequential | 966 µs/op · 3000 allocs | **205 µs/op · 0 allocs** |
-| 1000-element slice, parallel | 291 µs/op | ~230 µs/op (parallel only pays for I/O-bound translators) |
-| nested struct | 1081 ns/op · 6 allocs | **324 ns/op · 0 allocs** |
+| single struct, in-memory dict | 939 ns/op · 4 allocs | **~90–115 ns/op · 16 B · 1 alloc** |
+| 1000-element slice, sequential | 966 µs/op · 3000 allocs | **~105–120 µs/op · 0 allocs** |
+| 1000-element slice, parallel | 291 µs/op | **slower than sequential below ~4k elements**, faster above |
+| nested struct | 1081 ns/op · 6 allocs | **~140–300 ns/op · 0 allocs** |
 
-How it got there: per-type config cache with precomputed traversal steps (only nested or tagged fields are visited), pre-split tag names and target-field indexes, copy-on-write registries instead of RWMutex, lazy visited set for cycle safety, and a two-phase prefetch that replaces N database round-trips with one `IN` query per group. To profile yourself:
+Parallelism only pays once the per-element cost is dominated by something other than reflection — database lookups, or very large slices. Because of that, `Config.Performance.ParallelThreshold` defaults to 4096 (it used to be 100, which made `TranslateBatch`'s default path **slower** than sequential for 100–5000 elements). Explicit `WithParallel()` / `BatchTranslate(items, true)` still always use the worker pool.
+
+How it got there: per-type config cache with precomputed traversal steps (only nested or tagged fields are visited), pre-split tag names and target-field indexes, copy-on-write registries instead of RWMutex, lazy visited set for cycle safety, chunked worker dispatch with `MaxConcurrency`, and a two-phase prefetch that replaces N database round-trips with one `IN` query per group. To profile yourself:
 
 ```bash
 go test -run xxx -bench 'BenchmarkTranslateBatch$' -cpuprofile cpu.out -o dict.test ./
 go tool pprof -top -nodecount=20 dict.test cpu.out      # or: -http=:8080 for the flame graph
 ```
 
-CI posts a `benchstat` comparison (base vs head) in every pull request's job summary; `go test -fuzz FuzzParseDBTag` fuzzes the tag parser.
+CI posts a `benchstat` comparison (base vs head) in every pull request's job summary; `go test -fuzz FuzzParseDBTag` fuzzes the tag parser and `go test -fuzz FuzzMask` the masking formats.
 
 ## Concurrency and limits
 
@@ -167,15 +169,30 @@ CI posts a `benchstat` comparison (base vs head) in every pull request's job sum
 - Registering a translator invalidates the per-type configuration cache, so it takes effect for types that were already translated.
 - Cyclic structures (self-referencing pointers, parent/child links) are handled: each pointer target is translated once per `Translate` call.
 - Translation is best-effort: a missing dictionary, missing target field or non-string target is silently skipped, not an error. Errors come only from translators (e.g. database failures).
-- Source fields must be `string` or integer kinds; target fields must be `string`.
-- Do not mutate registered dictionary maps or configuration objects while they are in use. Concurrent calls must not write the same output object; user-supplied translators and caches must provide their own concurrency safety.
-- `WithParallel` / `BatchTranslate(..., true)`: nested pointer targets shared by several elements are translated exactly once (a shared visited set), but the *same pointer appearing several times as a top-level element* is translated by whichever worker gets it — de-duplicate such slices before translating in parallel. Parallel mode pays off for I/O-bound translators (database lookups); for in-memory dictionaries the sequential path is usually faster.
+- Source fields must be `string` or integer kinds for every tag, including `dict:` (integers are looked up as their decimal string); target fields must be `string`.
+- Do not mutate registered dictionary maps or configuration objects while they are in use. `GetConfig` returns an immutable snapshot and never nil; `SetConfig(nil)` restores defaults. Registering middlewares/plugins/factories publishes a new snapshot, so in-place edits of an already-set `*Config` are not picked up afterwards.
+- `Mask` reports an error when a field carries a masking format but is not a string (e.g. `int`): a silently skipped field would leave the value in plaintext. `*string` fields are dereferenced and masked. Concurrent calls must not write the same output object; user-supplied translators and caches must provide their own concurrency safety.
+- `WithParallel` / `BatchTranslate(..., true)`: every translated object is visited at most once per call, including a pointer that is both a nested pointer target and a top-level element (a shared visited set covers both paths). Parallel mode pays off for I/O-bound translators (database lookups) or slices above roughly 4k elements; for smaller in-memory batches the sequential path is faster — which is why `ParallelThreshold` is 4096.
+
+### Instance isolation boundary
+
+`NewDictManager()` isolates the *registry*, not the process. What is shared:
+
+| Resource | Isolated per `DictManager`? |
+| --- | --- |
+| dictionaries (`RegisterDict`), custom translators, mask formats | ✅ isolated |
+| enums (`RegisterEnum` / `EnumTranslator`) | ❌ package-global |
+| DB / dictTable / dictTableTwo backends and their result caches | ❌ package-global (one per kind, namespace-isolated internally) |
+| global config (`SetConfig`, cache settings, middlewares, plugins, factories) | ❌ package-global |
+| `Framework` preload (`Framework.Preloaded`) and metrics | ✅ per `Framework` instance |
+
+So multiple tenants inside one process share enums and database backends — register those per process, not per manager.
 
 ## Framework mode
 
 `Framework` bundles an isolated `DictManager`, preload, strategy dispatch and metrics (`NewFramework`, `GetFramework`). Register dictionaries on that instance. `GetFramework` is created at package initialization; `SetConfig` does not rebuild it.
 
-Compatibility fields are not all wired into execution: `MaxConcurrency`, `DBPoolSize`, `BatchOptions.Concurrency`, and `TranslateOptions` other than `Framework.Translate`'s `Strategy` currently do not control translation. The worker pool has at most 10 workers; `ParallelThreshold` applies to `TranslateBatch`, while `WithParallel`/`BatchTranslate` use the documented 10-element threshold. Plugins are initialized by `Framework.Init`, but `Plugin.Execute` and registered translator factories are not invoked automatically. Middleware runs only through `TranslateWithOptions` (including the default Framework path), not plain `Translate`; it is call-level, not a populated field-by-field event stream. These compatibility hooks are not new feature commitments. See [FRAMEWORK.md](FRAMEWORK.md).
+Concurrency controls are now wired: `Config.Performance.MaxConcurrency` caps the worker pool (0 = `GOMAXPROCS`), `BatchOptions.Concurrency` overrides it for one call, each worker gets at least 256 elements, and `TranslateWithOptions` honours `Parallel` and `SkipCache` (`SkipCache` bypasses the result cache for that call only). `ParallelThreshold` applies to `TranslateBatch`, while `WithParallel`/`BatchTranslate` keep the documented 10-element threshold. Still inert and documented as such: `Performance.DBPoolSize` (deprecated — set `SetMaxOpenConns` on your own `*sql.DB`), `TranslateOptions.BatchMode`, and `Framework.Translate` fields other than `Strategy`. Plugins are initialized by `Framework.Init`, but `Plugin.Execute` and registered translator factories are not invoked automatically. Middleware runs only through `TranslateWithOptions` (including the default Framework path), not plain `Translate`; it is call-level, not a populated field-by-field event stream. These compatibility hooks are not new feature commitments. See [FRAMEWORK.md](FRAMEWORK.md).
 
 ## License
 

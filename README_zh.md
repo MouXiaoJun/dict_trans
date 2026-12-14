@@ -502,9 +502,25 @@ CI 在每个 PR 的 job summary 里贴 `benchstat` 对比（base vs head）；`g
 - 支持自引用 / 环形结构（父子链、树的 parent 指针）：同一指针目标在一次 `Translate` 内只翻译一次，顶层切片共享一份访问集，父子链数据是 O(n)。
 - 翻译是尽力而为：字典不存在、目标字段不存在、目标不是 string 都会静默跳过，不报错；错误只来自翻译器本身（例如数据库查询失败）。
 - 并行批量翻译在第一个翻译器错误后停止其余 worker 并返回该错误，已翻译的元素保留结果。
-- 源字段支持 string 与整数类型，目标字段必须是 string。
+- 源字段支持 string 与整数类型（所有标签一致，含 `dict:`——整数按十进制字符串查表），目标字段必须是 string。
 - 注册的字典 map 和配置对象在使用期间不得被外部修改；并发调用不能写同一个输出对象，自定义翻译器与缓存也须自行保证并发安全。
-- `WithParallel` / `BatchTranslate(..., true)`：被多个元素共享的**嵌套**指针目标只翻译一次（共享 visited 集）；但**同一指针作为顶层元素重复出现**时会被不同 worker 并发翻译，请先去重再并行。并行对 I/O 型翻译器（DB 查询）划算，纯内存字典通常顺序更快。
+- `GetConfig` 返回不可变快照且永不为 nil，`SetConfig(nil)` 恢复默认配置；注册中间件/插件/工厂会发布新快照，之后就地修改已设置的 `*Config` 不再生效。
+- `Mask` 遇到"带 mask 格式但不是字符串"的字段（如 `int`）会返回错误而不是静默跳过——静默跳过等于把明文留在结果里；`*string` 字段解引用后脱敏，单字符姓名也会被掩掉。
+- `WithParallel` / `BatchTranslate(..., true)`：每次调用的每个对象最多翻译一次，包括"既是嵌套指针目标、又是顶层元素"的同一指针（两条路径共享 visited 集）。并行对 I/O 型翻译器（DB 查询）或 4k 条以上大切片划算，较小的纯内存批量用顺序路径更快——`ParallelThreshold` 因此默认 4096。
+
+### 实例隔离边界
+
+`NewDictManager()` 隔离的是**注册表**，不是整个进程。实际共享情况：
+
+| 资源 | 是否随 `DictManager` 隔离 |
+| --- | --- |
+| 字典（`RegisterDict`）、自定义翻译器、脱敏格式 | ✅ 隔离 |
+| 枚举（`RegisterEnum` / `EnumTranslator`） | ❌ 进程级全局 |
+| DB / dictTable / dictTableTwo 后端及其结果缓存 | ❌ 进程级全局（每类一份，内部按命名空间隔离） |
+| 全局配置（`SetConfig`、缓存配置、中间件、插件、工厂） | ❌ 进程级全局 |
+| `Framework` 预加载（`Framework.Preloaded`）与指标 | ✅ 按 `Framework` 实例 |
+
+也就是说，同进程内的多租户会共享枚举与数据库后端——这些请按进程注册，不要指望按管理器隔离。
 
 ## Struct Tags 说明
 
@@ -547,7 +563,7 @@ go get github.com/MouXiaoJun/dict_trans
 
 `Framework` 封装独立字典管理器、预加载、策略分发和指标。它不是所有历史扩展接口都已接通的通用框架。
 
-当前 `MaxConcurrency`、`DBPoolSize`、`BatchOptions.Concurrency` 和 `TranslateOptions` 中除 `Framework.Translate` 的 `Strategy` 外的字段不控制翻译流程；worker 最多 10 个。`ParallelThreshold` 用于 `TranslateBatch`，`WithParallel`/`BatchTranslate` 使用已说明的 10 元素阈值。插件由 `Framework.Init` 初始化，但 `Plugin.Execute` 与已注册工厂不自动调用。中间件只在 `TranslateWithOptions`（包括 Framework 默认路径）调用级执行，不是自动填充字段信息的逐字段事件；普通 `Translate` 不运行中间件。
+并发相关配置已接入：`Config.Performance.MaxConcurrency` 限制 worker 数（0 = 按 GOMAXPROCS），`BatchOptions.Concurrency` 覆盖单次调用的 worker 数，每个 worker 至少分到 256 个元素，`TranslateWithOptions` 的 `Parallel` 与 `SkipCache` 都会生效（`SkipCache` 只跳过本次调用的结果缓存）。仍为保留字段：`Performance.DBPoolSize`（已标 Deprecated——连接池请在自己的 `*sql.DB` 上设置 `SetMaxOpenConns`）、`TranslateOptions.BatchMode`，以及 `Framework.Translate` 中除 `Strategy` 外的字段。`ParallelThreshold` 用于 `TranslateBatch`，`WithParallel`/`BatchTranslate` 使用已说明的 10 元素阈值。插件由 `Framework.Init` 初始化，但 `Plugin.Execute` 与已注册工厂不自动调用。中间件只在 `TranslateWithOptions`（包括 Framework 默认路径）调用级执行，不是自动填充字段信息的逐字段事件；普通 `Translate` 不运行中间件。
 
 ### 核心优势
 
@@ -562,7 +578,7 @@ go get github.com/MouXiaoJun/dict_trans
 config := &dict.Config{
     Performance: dict.PerformanceConfig{
         BatchQueryThreshold: 10,
-        ParallelThreshold:   100,
+        ParallelThreshold:   4096, // 实测交叉点：低于此值并行比顺序慢
     },
     Cache: dict.CacheConfig{
         Enabled:   true,

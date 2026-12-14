@@ -5,6 +5,38 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.2] - 2026-12-13
+
+### Fixed
+
+- **并行批量翻译会并发写同一对象**：顶层指针元素不记 visited，当同一对象"既是某元素的嵌套指针子节点、又是另一个顶层元素"时，两个 worker 会同时写它的字段（`go test -race` 可复现）。现在顶层指针元素也进共享 visited 集，每次调用的每个对象最多翻译一次；README 里"顶层重复指针需调用方去重"的限制随之取消。
+- **`GetConfig` / 配置注册的数据竞争**：`RegisterMiddleware` / `RegisterPlugin` / `RegisterTranslatorFactory` 曾在锁内原地 append 切片，而遍历方不持锁读，导致 data race。配置改为写时复制的不可变快照（`atomic.Pointer`），注册发布新快照。
+- **`SetConfig(nil)` 直接 panic**：`GetConfig` 曾原样返回 nil，随后 `resultCache.storage()` 空指针崩溃。现在 `GetConfig` 永不为 nil，`SetConfig(nil)` 恢复默认配置。
+- **`dict:` 标签对整数源字段静默不翻译**：与 `enum` / `translate` / `db` 的行为不一致（README 已声明源字段支持整数）。整数现按十进制字符串查表。
+- **`DefaultTranslateStrategy` 是空实现**：设为默认策略后翻译静默失效。现在委托给默认管理器，等价于 `Translate`。
+- **脱敏泄露**：单字符姓名曾原样返回；`*string` 字段带 mask 格式时被静默跳过；带格式的非字符串字段也被静默跳过（等于明文残留）。现在指针会解引用后脱敏，单字符姓名掩掉，非字符串字段返回错误（错误信息点名字段与类型）。
+
+### Changed
+
+- `Config.Performance.ParallelThreshold` 默认值 100 → **4096**。并行 worker pool 在 100–5000 条区间比顺序路径慢（实测 1000 条：约 130 µs 并行 vs 约 110 µs 顺序），4096 是实测交叉点。显式 `WithParallel()` / `BatchTranslate(items, true)` 行为不变。
+- `Config.Performance.MaxConcurrency` 真正接入并行 worker 数（`<= 0` 时用 `GOMAXPROCS`），并按每 worker 至少 256 个元素收敛分片，避免小批量开一堆 goroutine（1000 条从固定 10 个 worker / 28 次分配降到 4 个 worker / 16 次分配）。
+- `SetConfig` 之后就地修改传入的 `*Config` 不会再生效（请在需要时重新 `SetConfig`）。
+- **兼容性提醒（脱敏）**：`Mask` 对"带 mask 格式但不是字符串"的字段（如 `int`）从"静默跳过"改为**返回错误**；
+  单字符姓名从"原样返回"改为 `*`。依赖旧行为的调用方需要检查 `Mask` 的返回值，或在 schema 上把这类字段
+  改成字符串 / 去掉 tag。这两处都是明文泄露，不修不行。
+
+### Added
+
+- `TranslateWithOptions` 接入 `Parallel` 与 `SkipCache`：`SkipCache` 只让本次调用的 DB 类查询绕过结果缓存（批量预取仍生效，只是不读不写缓存）。
+- `BatchOptions.Concurrency` 接入：覆盖本次并行批量的 worker 上限。
+- 零第三方依赖的 `database/sql` 假驱动集成测试：覆盖 `CreateDictTableTranslatorFromDB*` 的 SQL 生成、`IN` 批查、`LoadDict`、类型表校验、自定义表结构，以及 `SkipCache` 的打库次数。
+- README 增加「实例隔离边界」表：字典 / 自定义翻译器 / 脱敏格式按管理器隔离；枚举、DB/dictTable/dictTableTwo 后端与结果缓存、全局配置是进程级共享。
+- 回归测试：并行顶层别名、并行/顺序一致性、`MaxConcurrency` 生效、并发注册配置、`SetConfig(nil)`、配置快照不可变、默认策略实际翻译、整数源字段、脱敏边界（单字符姓名/字符串指针/别名类型/非字符串报错），以及 `FuzzMask`。
+
+### Deprecated
+
+- `Performance.DBPoolSize`：本库不持有 `*sql.DB`，无法控制连接池；请在调用方的 `*sql.DB` 上设置 `SetMaxOpenConns` / `SetMaxIdleConns`。
+
 ## [1.3.1] - 2026-08-30
 
 ### Fixed / Changed
@@ -14,7 +46,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Compatibility: custom-cache keys become cold and are private to a registration. Use positive TTL or external eviction to reclaim old namespaces.
 - Align LICENSE and current documentation with MIT, as confirmed by the maintainer; preserve existing copyright notices.
 
-## [1.3.0] - 2026-02-XX
+## [1.3.0] - 2026-08-29
 
 ### Added
 - 数据脱敏：struct tag 驱动（`mask:"phone"` / `mask:"3,4"` / `mask:"-"` / `mask:"*"`）
@@ -24,30 +56,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 泛型入口 MaskOf；自定义格式 RegisterMaskFormat（按管理器隔离，注册后即时生效）
 - 脱敏与翻译共存：先 Translate 后 Mask，配置缓存独立
 
-## [Unreleased]
-
-### Added
-- 字典翻译功能（内存字典）
-- 字典表翻译功能（单表结构）
-- 双表字典翻译功能（字典类型表+字典数据表）
-- 枚举转换功能
-- 数据库翻译功能（类似 Easy Trans）
-- 嵌套翻译功能
-- 自定义翻译器
-- 包装类型支持
-- 批量并行翻译
-- 高性能翻译框架（中间件、插件、策略、监控）
-- 配置缓存机制
-- 结果缓存机制
-- 批量查询优化
-- 预加载机制
-- 性能监控
+## [1.2.1] - 2026-08-18
 
 ### Changed
-- 优化了反射性能
-- 改进了缓存策略
 
-## [1.0.0] - 2024-XX-XX
+- 文档：性能章节补充 v1.0 → v1.2.1 数据、profiling 方法、CI benchstat / fuzz 说明。
+
+## [1.2.0] - 2026-08-18
+
+### Added
+
+- `TranslateWith` 函数式选项：`WithContext` / `WithParallel` / `WithoutPrefetch`；两阶段 DB 预取把 N+1 查询压成每组一次 `IN`。
+- 可选后端接口 `ContextTranslator` / `DBContextTranslator` / `DBBatchTranslator` / `DictTableContextTranslator` / `DictTableBatchTranslator` / `DictTableLoader`。
+- `TranslateOf` / `BatchTranslateOf` 泛型入口。
+
+### Changed
+
+- 按类型预算遍历步骤（只走嵌套或带标签字段）、预拆标签名与目标字段索引；每个 `Translate` 的访问集按需分配。
+
+## [1.1.0] - 2026-08-18
+
+### Changed
+
+- 注册表改为写时复制（`atomic.Pointer`），读路径无锁。
+- 循环结构安全：同一指针目标每次调用最多翻译一次。
+- 统一 `db` / `dictTable` / `dictTableTwo` 到 `lookupManager`（缓存装饰器 + 原子后端替换）。
+
+## [1.0.1] - 2026-08-18
+
+### Fixed
+
+- 清除 golangci-lint 报告（未使用字段、errcheck、ineffassign、死反射代码）。
+- 过期缓存条目同步删除；`maxEntries <= 0` 表示不限量。
+
+## [1.0.0] - 2026-01-05
 
 ### Added
 - 初始版本发布
