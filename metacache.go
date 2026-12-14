@@ -94,24 +94,24 @@ func (dm *DictManager) getOrCreateConfig(rt reflect.Type) *structConfig {
 		} else if dbTag != "" {
 			// 数据库翻译（类似 Easy Trans 的自动查表）
 			// 格式: db:"table=user,key=id,value=name"
-			translator := parseDBTag(dbTag)
+			translator := dm.parseDBTag(dbTag)
 			if translator != nil {
 				fieldCfg.translator = translator
 				fieldCfg.translatorTag = dbTag
 			}
 		} else if dictTableTwoTag != "" {
 			// 双表字典翻译（字典类型表+字典数据表）
-			translator := createDictTableTwoTranslator(dictTableTwoTag)
+			translator := dm.createDictTableTwoTranslator(dictTableTwoTag)
 			fieldCfg.translator = translator
 			fieldCfg.translatorTag = dictTableTwoTag
 		} else if dictTableTag != "" {
 			// 字典表翻译（从数据库字典表读取，单表）
-			translator := createDictTableTranslator(dictTableTag)
+			translator := dm.createDictTableTranslator(dictTableTag)
 			fieldCfg.translator = translator
 			fieldCfg.translatorTag = dictTableTag
 		} else if enumTag != "" {
 			// 枚举翻译
-			fieldCfg.translator = DefaultEnumTranslator()
+			fieldCfg.translator = dm.enumTranslator()
 			fieldCfg.translatorTag = enumTag
 		} else if dictTag != "" {
 			// 字典翻译（兼容旧版本，内存字典）：逗号前是字典名，这里拆好，热路径不再 Split

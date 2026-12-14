@@ -29,6 +29,13 @@ func NewIsolatedManager(options ManagerOptions) (*DictManager, error) {
 	dm := NewDictManager()
 	dm.rt = &managerRuntime{mode: modeIsolated}
 	dm.rt.cfg.Store(cloneConfig(options.Config))
+
+	// 枚举与三类后端全部新建：Isolated 不存在指向全局的引用。
+	dm.enums = &EnumTranslator{}
+	cfgOf := func() *Config { return dm.config() }
+	dm.lookups[lookupDB] = newLookupManager("db", cfgOf)
+	dm.lookups[lookupDictTable] = newLookupManager("dictTable", cfgOf)
+	dm.lookups[lookupDictTableTwo] = newLookupManager("dictTableTwo", cfgOf)
 	return dm, nil
 }
 
@@ -47,6 +54,9 @@ func (dm *DictManager) SetConfig(config *Config) error {
 	}
 	if dm.rt.mode == modeIsolated {
 		dm.rt.cfg.Store(cloneConfig(config))
+		// 保守失效：配置变更后三类缓存全部换代次，保证"在途旧请求不写入新代次"
+		// 且旧策略（TTL/容量/存储）不再影响后续读取。不复用配置比较（接口值不一定可比较）。
+		dm.clearAllResultCaches()
 		return nil
 	}
 	// Legacy：与包级 SetConfig 等价（但先校验+复制）。包级 SetConfig 保持历史契约不变。

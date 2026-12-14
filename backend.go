@@ -45,27 +45,14 @@ type DictTableLoader interface {
 // ---------------------------------------------------------------------------
 
 var (
-	defaultDBTranslatorManager = newLookupManager("db")
-	defaultDictTableManager    = newLookupManager("dictTable")
-	defaultDictTableTwoManager = newLookupManager("dictTableTwo")
+	defaultDBTranslatorManager = newLookupManager("db", nil)
+	defaultDictTableManager    = newLookupManager("dictTable", nil)
+	defaultDictTableTwoManager = newLookupManager("dictTableTwo", nil)
 )
 
 // RegisterDBTranslator 注册数据库翻译器（可选实现 DBContextTranslator / DBBatchTranslator）
 func RegisterDBTranslator(translator DBTranslator) {
-	b := &lookupBackend{
-		one: func(ctx context.Context, p []string, key string) (string, error) {
-			if ct, ok := translator.(DBContextTranslator); ok {
-				return ct.QueryContext(ctx, p[0], p[1], p[2], key)
-			}
-			return translator.Query(p[0], p[1], p[2], key)
-		},
-	}
-	if bt, ok := translator.(DBBatchTranslator); ok {
-		b.many = func(ctx context.Context, p []string, keys []string) (map[string]string, error) {
-			return bt.QueryBatch(ctx, p[0], p[1], p[2], keys)
-		}
-	}
-	defaultDBTranslatorManager.register(b)
+	defaultDBTranslatorManager.register(dbBackendOf(translator))
 }
 
 // EnableDBCache 启用 / 禁用数据库翻译结果缓存
@@ -75,6 +62,19 @@ func EnableDBCache(enabled bool) { defaultDBTranslatorManager.cacheEnabled.Store
 func ClearDBCache() { defaultDBTranslatorManager.clear() }
 func createDBTranslator(table, keyField, valueField string) Translator {
 	return newLookupTranslator(defaultDBTranslatorManager, table, keyField, valueField)
+}
+
+// 实例绑定的构造：Isolated 用自己的后端管理器，Legacy 用默认单例（等价旧行为）。
+func (dm *DictManager) createDBTranslator(table, keyField, valueField string) Translator {
+	return newLookupTranslator(dm.lookups[lookupDB], table, keyField, valueField)
+}
+
+// enumTranslator 返回本实例的枚举解析器（Legacy → 全局单例）。
+func (dm *DictManager) enumTranslator() *EnumTranslator {
+	if dm.enums == nil {
+		return defaultEnumTranslator
+	}
+	return dm.enums
 }
 func dictTableBackend(translator interface {
 	QueryDict(dictType, dictKey string) (string, error)
@@ -124,4 +124,12 @@ func EnableDictTableTwoCache(enabled bool) { defaultDictTableTwoManager.cacheEna
 func ClearDictTableTwoCache() { defaultDictTableTwoManager.clear() }
 func createDictTableTwoTranslator(dictTypeCode string) Translator {
 	return newLookupTranslator(defaultDictTableTwoManager, dictTypeCode)
+}
+
+func (dm *DictManager) createDictTableTranslator(dictType string) Translator {
+	return newLookupTranslator(dm.lookups[lookupDictTable], dictType)
+}
+
+func (dm *DictManager) createDictTableTwoTranslator(dictTypeCode string) Translator {
+	return newLookupTranslator(dm.lookups[lookupDictTableTwo], dictTypeCode)
 }

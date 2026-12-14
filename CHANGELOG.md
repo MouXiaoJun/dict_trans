@@ -31,6 +31,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 本阶段**不改变 Legacy 行为**，也不改变既有公开 API 签名；新增 6 条公开声明（见契约 §13）。
 - 枚举 / DB 后端 / 结果缓存 / 解包器的实例化属 P2；`Framework` 相关属 P3。
 
+### Added — P2 完整实例隔离
+
+- 枚举：`Isolated` 拥有实例级 `EnumTranslator`；`enum:` 标签通过所属实例解析。
+- DB 后端：三类 `lookupManager`（`db` / `dictTable` / `dictTableTwo`）按实例绑定；
+  `db:` / `dictTable:` / `dictTableTwo:` 标签、批量预取、`SkipCache` 全部走所属实例的后端。
+- 结果缓存：缓存策略（TTL / 容量 / 开关 / `CustomCache`）从**所属实例的配置**读取，
+  与后端快照同代；`Isolated.SetConfig` 后保守换代次（三类缓存全部失效），保证在途旧请求
+  不会把旧结果写入新代次。
+- 字典 map 所有权：`Isolated` 的 `RegisterDict` 复制传入 map、`GetDict` 返回副本；
+  `RegisterEnum` 同样复制。Legacy 保持历史引用语义（行为不变）。
+- 解包器：新增实例级 `RegisterUnWrapper`，**始终作用于所属 Manager**（解包器本就是实例级状态）。
+- 新增 11 个实例级方法（`RegisterEnum` / `RegisterDBTranslator` / `RegisterDictTableTranslator` /
+  `RegisterDictTableTwoTranslator` / `RegisterUnWrapper` / `Enable{DBCache,DictTableCache,DictTableTwoCache}` /
+  `Clear{DBCache,DictTableCache,DictTableTwoCache}`），P1 的 6 项 + P2 的 11 项 = 17 项，
+  均在契约 §13 的 20 项清单内。
+- `tests/audit/p2_isolation_test.go`：枚举 / 后端 / 缓存 / map 所有权 / 解包器隔离、
+  未注册后端不回落全局、共享 `CustomCache` 的键与清理隔离、注册校验（nil / typed nil / 空名）、
+  配置变更代次（在途请求与换代次交叉）、`SkipCache` 与批量预取走实例后端。
+- `bench_test.go` 新增 Isolated 双路径基准（`BenchmarkIsolatedTranslateSingle/Batch`）。
+
+### Notes（P2）
+
+- `Isolated` 的实例级 `Enable*`/`Clear*` 只影响本实例；Legacy 下它们等价包级操作
+  （后端是进程级共享的），godoc 已逐条写明。
+- 共享同一个 `CustomCache` 时，实例级 `Clear*` 只切换本实例的代次，**不调用**存储的 `Clear()`；
+  但 `TTL = 0` 时旧代次的条目不会自然过期——这是外部缓存的生命周期边界，本轮不引入后台清理。
+- `Plugins` / `PreloadDicts` 的消费仍在 `Framework.Init`（P3）。
+
 ## [1.3.4] - 2026-12-13
 
 ### Fixed

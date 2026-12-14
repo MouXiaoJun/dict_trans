@@ -18,22 +18,26 @@ import (
 type resultCache struct {
 	name       string // 前缀，三类缓存共用一个 CustomCache 时不撞 key
 	enabled    *atomic.Bool
+	cfg        func() *Config // 所属实例的配置视图（与后端快照同代）
 	mu         sync.Mutex
 	memory     Cache
 	maxEntries int
 	ttl        int
 }
 
-func newResultCache(name string, enabled *atomic.Bool) *resultCache {
+func newResultCache(name string, enabled *atomic.Bool, cfg func() *Config) *resultCache {
 	// 独立命名空间也隔离共享 CustomCache 中其他进程 / 注册代次的结果。
 	var nonce [16]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
 		panic(fmt.Errorf("dict: initialize result cache namespace: %w", err))
 	}
-	return &resultCache{name: name + ":" + hex.EncodeToString(nonce[:]), enabled: enabled}
+	if cfg == nil {
+		cfg = func() *Config { return configValue.Load() }
+	}
+	return &resultCache{name: name + ":" + hex.EncodeToString(nonce[:]), enabled: enabled, cfg: cfg}
 }
 func (c *resultCache) storage() (Cache, int) {
-	cfg := GetConfig().Cache
+	cfg := c.cfg().Cache
 	if !c.enabled.Load() || !cfg.Enabled {
 		return nil, 0
 	}

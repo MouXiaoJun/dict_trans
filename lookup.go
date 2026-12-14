@@ -11,10 +11,23 @@ import (
 // parts 是查找分组（dictTable：[dictType]；db：[table, keyField, valueField]），key 是字典键
 // ---------------------------------------------------------------------------
 
+// lookupKind 三类 DB 后端的下标（DictManager.lookups 用）。
+type lookupKind uint8
+
+const (
+	lookupDB lookupKind = iota
+	lookupDictTable
+	lookupDictTableTwo
+	lookupKindCount
+)
+
 type lookupManager struct {
 	name         string
 	backend      atomic.Pointer[lookupBackend] // 用户注册的后端，写时整体替换
 	cacheEnabled atomic.Bool
+	// cfg 提供"本管理器所属实例"的配置视图：Legacy → 全局快照，Isolated → 实例配置。
+	// 结果缓存的 TTL / 容量 / 开关 / 存储对象都从它读取，保证与后端快照同代。
+	cfg func() *Config
 }
 
 // lookupBackend 把三类后端接口统一成 one / many / load 三个能力；many / load 为 nil 表示不支持
@@ -25,13 +38,16 @@ type lookupBackend struct {
 	load  func(ctx context.Context, parts []string) (map[string]string, error)
 }
 
-func newLookupManager(name string) *lookupManager {
-	m := &lookupManager{name: name}
+func newLookupManager(name string, cfg func() *Config) *lookupManager {
+	if cfg == nil {
+		cfg = func() *Config { return configValue.Load() }
+	}
+	m := &lookupManager{name: name, cfg: cfg}
 	m.cacheEnabled.Store(true)
 	return m
 }
 func (m *lookupManager) register(b *lookupBackend) {
-	b.cache = newResultCache(m.name, &m.cacheEnabled)
+	b.cache = newResultCache(m.name, &m.cacheEnabled, m.cfg)
 	m.backend.Store(b)
 }
 
@@ -43,7 +59,7 @@ func (m *lookupManager) clear() {
 			return
 		}
 		next := *old
-		next.cache = newResultCache(m.name, &m.cacheEnabled)
+		next.cache = newResultCache(m.name, &m.cacheEnabled, m.cfg)
 		if m.backend.CompareAndSwap(old, &next) {
 			return
 		}
